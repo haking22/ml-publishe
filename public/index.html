@@ -281,30 +281,40 @@ async function api(path, body) {
 const message = (kind, text) => el('p', { className: `msg ${kind}`, textContent: text });
 
 let session = { open: false, loggedIn: false };
+let renderingChrome = false;
 
 async function renderChrome(error) {
-  const box = $('#chrome');
-  session = await api('/api/chrome/status').catch(() => session);
-  if (session.hosted) {
-    box.replaceChildren(el('span', { className: 'dot warn' }), el('span', { textContent: 'Versión web: para publicar usa la app en tu computadora' }));
+  if (renderingChrome) {
+    console.log('⚠️ renderChrome() already in progress, skipping');
     return;
   }
-  const [dot, label] = !session.open ? ['', 'Chrome cerrado']
-    : session.loggedIn ? ['on', 'Sesión de Mercado Libre activa']
-    : ['warn', 'Inicia sesión en Mercado Libre en Chrome'];
-  const btn = el('button', { type: 'button', textContent: session.open ? 'Actualizar' : 'Abrir Chrome',
-    title: 'Abre tu Google Chrome con un perfil aparte. Entra a Mercado Libre a mano.' });
-  btn.onclick = async () => {
-    btn.disabled = true;
-    try {
-      if (!session.open) await api('/api/chrome/open', {});
-      await renderChrome();
-    } catch (err) {
-      btn.disabled = false;
-      renderChrome(err.message);
+  renderingChrome = true;
+  try {
+    const box = $('#chrome');
+    session = await api('/api/chrome/status').catch(() => session);
+    if (session.hosted) {
+      box.replaceChildren(el('span', { className: 'dot warn' }), el('span', { textContent: 'Versión web: para publicar usa la app en tu computadora' }));
+      return;
     }
-  };
-  box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn);
+    const [dot, label] = !session.open ? ['', 'Chrome cerrado']
+      : session.loggedIn ? ['on', 'Sesión de Mercado Libre activa']
+      : ['warn', 'Inicia sesión en Mercado Libre en Chrome'];
+    const btn = el('button', { type: 'button', disabled: false, textContent: session.open ? 'Actualizar' : 'Abrir Chrome',
+      title: 'Abre tu Google Chrome con un perfil aparte. Entra a Mercado Libre a mano.' });
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        if (!session.open) await api('/api/chrome/open', {});
+        await renderChrome();
+      } catch (err) {
+        btn.disabled = false;
+        renderChrome(err.message);
+      }
+    };
+    box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn);
+  } finally {
+    renderingChrome = false;
+  }
 }
 
 function renderProperty(p, url) {
