@@ -103,7 +103,7 @@ function login(req, user, password) {
   return { ok: true, cookie: sessionCookie(req, createToken(user), SESSION_HOURS * 3600) };
 }
 
-function saveUserProfile(user, phone, whatsapp) {
+function saveUserProfile(user, phone, whatsapp, mlToken = null, mlUserId = null) {
   const key = String(user || '').toLowerCase();
   if (!USERS[key]) return false;
   if (typeof USERS[key] === 'string') {
@@ -111,6 +111,8 @@ function saveUserProfile(user, phone, whatsapp) {
   }
   USERS[key].phone = phone || '';
   USERS[key].whatsapp = whatsapp || '';
+  if (mlToken) USERS[key].ml_token = mlToken;
+  if (mlUserId) USERS[key].ml_user_id = mlUserId;
   try {
     const usersPath = path.join(__dirname, '..', '..', 'data', 'users.json');
     fs.writeFileSync(usersPath, JSON.stringify(USERS, null, 2), 'utf8');
@@ -129,6 +131,20 @@ function getUserProfile(user) {
   return profile;
 }
 
+function getMercadoLibreToken(user) {
+  const key = String(user || '').toLowerCase();
+  const userEntry = USERS[key];
+  if (!userEntry || typeof userEntry === 'string') return null;
+  return userEntry.ml_token || null;
+}
+
+function getMercadoLibreUserId(user) {
+  const key = String(user || '').toLowerCase();
+  const userEntry = USERS[key];
+  if (!userEntry || typeof userEntry === 'string') return null;
+  return userEntry.ml_user_id || null;
+}
+
 const logoutCookie = req => sessionCookie(req, '', 0);
 
-module.exports = { hashPassword, verifyPassword, currentUser, login, logoutCookie, saveUserProfile, getUserProfile };
+module.exports = { hashPassword, verifyPassword, currentUser, login, logoutCookie, saveUserProfile, getUserProfile, getMercadoLibreToken, getMercadoLibreUserId };

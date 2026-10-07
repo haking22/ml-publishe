@@ -9,6 +9,7 @@ const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./servic
 const registry = require('./registry');
 
 const auth = require('./auth');
+const ml = require('./services/mercado-libre');
 
 const app = express();
 app.use(express.json());
@@ -61,6 +62,102 @@ app.post('/api/profile', (req, res) => {
     res.json({ ok: true });
   } else {
     res.status(500).json({ error: 'Error guardando perfil' });
+  }
+});
+
+// Mercado Libre OAuth endpoints
+const PUBLIC_ML_PATHS = ['/api/auth/start', '/api/auth/callback'];
+const mlAuthRouter = (req, res, next) => {
+  if (PUBLIC_ML_PATHS.includes(req.path)) return next();
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  next();
+};
+
+app.get('/api/auth/start', (req, res) => {
+  if (!process.env.ML_CLIENT_ID) {
+    return res.status(500).json({ error: 'ML_CLIENT_ID no configurado' });
+  }
+  const params = new URLSearchParams({
+    client_id: process.env.ML_CLIENT_ID,
+    response_type: 'code',
+    redirect_uri: process.env.ML_REDIRECT_URI,
+  });
+  const authUrl = `https://auth.mercadolibre.com.do/authorization?${params}`;
+  res.json({ authUrl });
+});
+
+app.get('/api/auth/callback', async (req, res) => {
+  const { code, error } = req.query;
+  if (error) {
+    return res.status(400).json({ error: `Mercado Libre: ${error}` });
+  }
+  if (!code) {
+    return res.status(400).json({ error: 'No code provided' });
+  }
+  try {
+    const tokenResponse = await ml.exchangeCodeForToken(code);
+    const userInfo = await ml.getUserInfo(tokenResponse.access_token);
+
+    // Aquí redirigiríamos al usuario pero como es una SPA, devolvemos el token
+    // El frontend debe guardar esto de forma segura
+    res.json({
+      access_token: tokenResponse.access_token,
+      user_id: userInfo.id,
+    });
+  } catch (err) {
+    console.error('OAuth callback error:', err.message);
+    res.status(400).json({ error: 'Failed to authenticate with Mercado Libre' });
+  }
+});
+
+app.use(mlAuthRouter);
+
+app.post('/api/ml/connect', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+
+  const { access_token, user_id } = req.body;
+  if (!access_token || !user_id) {
+    return res.status(400).json({ error: 'Falta access_token o user_id' });
+  }
+
+  if (auth.saveUserProfile(user, null, null, access_token, user_id)) {
+    res.json({ ok: true, connected: true });
+  } else {
+    res.status(500).json({ error: 'Error guardando token' });
+  }
+});
+
+app.get('/api/ml/status', (req, res) => {
+  const user = auth.currentUser(req);
+  const mlToken = auth.getMercadoLibreToken(user);
+  const mlUserId = auth.getMercadoLibreUserId(user);
+  res.json({
+    connected: !!mlToken,
+    userId: mlUserId || null,
+  });
+});
+
+app.post('/api/ml/publish', async (req, res) => {
+  const user = auth.currentUser(req);
+  const mlToken = auth.getMercadoLibreToken(user);
+
+  if (!mlToken) {
+    return res.status(401).json({ error: 'No conectado a Mercado Libre' });
+  }
+
+  const propertyData = req.body;
+  if (!propertyData.title || !propertyData.price) {
+    return res.status(400).json({ error: 'Falta título o precio' });
+  }
+
+  try {
+    const result = await ml.publishItem(propertyData, mlToken);
+    res.json({ success: true, itemId: result.id, url: result.permalink });
+  } catch (err) {
+    console.error('Publish error:', err.message);
+    res.status(400).json({ error: err.message });
   }
 });
 
