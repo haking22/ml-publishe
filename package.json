@@ -1,0 +1,21 @@
+{
+  "name": "ml-publisher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Publica propiedades de Plusval en Mercado Libre República Dominicana",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "node --watch-path=src src/backend/server.js",
+    "start": "node src/backend/server.js",
+    "set-password": "node scripts/set-password.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "dotenv": "^18.0.5",
+    "express": "^5.2.1",
+    "playwright": "^1.63.0"
+  }
+}

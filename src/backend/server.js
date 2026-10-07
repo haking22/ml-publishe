@@ -1,0 +1,245 @@
+require('dotenv').config({ quiet: true, path: require('node:path').join(__dirname, '..', '..', '.env') });
+
+const path = require('node:path');
+const fs = require('node:fs/promises');
+const express = require('express');
+const chrome = require('../browser/chrome');
+const { publishProperty } = require('../browser/publisher');
+const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./services/scraper');
+const registry = require('./registry');
+
+const auth = require('./auth');
+
+const app = express();
+app.use(express.json());
+
+const PUBLIC_PATHS = ['/login.html', '/api/login', '/api/logout'];
+app.use((req, res, next) => {
+  if (PUBLIC_PATHS.includes(req.path) || req.path.startsWith('/legal/') || auth.currentUser(req)) return next();
+  if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Inicia sesión para continuar' });
+  res.redirect('/login.html');
+});
+
+app.post('/api/login', (req, res) => {
+  const result = auth.login(req, String(req.body?.user || ''), String(req.body?.password || ''));
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  res.setHeader('Set-Cookie', result.cookie);
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', async (req, res) => {
+  res.setHeader('Set-Cookie', auth.logoutCookie(req));
+  // Limpiar sesión de Mercado Libre en Chrome para forzar nuevo login
+  chrome.clearMercadoLibreCookies().catch(() => {});
+  res.json({ ok: true });
+});
+
+app.get('/api/session', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const profile = auth.getUserProfile(user);
+  res.json({
+    user,
+    phone: profile?.phone || '',
+    whatsapp: profile?.whatsapp || ''
+  });
+});
+
+app.get('/api/profile', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const profile = auth.getUserProfile(user);
+  res.json(profile || { phone: '', whatsapp: '' });
+});
+
+app.post('/api/profile', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const phone = String(req.body?.phone || '').trim();
+  const whatsapp = String(req.body?.whatsapp || '').trim();
+  if (auth.saveUserProfile(user, phone, whatsapp)) {
+    res.json({ ok: true });
+  } else {
+    res.status(500).json({ error: 'Error guardando perfil' });
+  }
+});
+
+app.use(express.static(path.join(__dirname, '..', '..', 'public')));
+
+// Bump when the legal documents change so every user has to accept the new version.
+const LEGAL_VERSION = '1.0';
+const ACCEPTANCE_FILE = path.join(__dirname, '..', '..', 'data', 'legal-acceptance.json');
+
+async function readAcceptance() {
+  try {
+    return JSON.parse(await fs.readFile(ACCEPTANCE_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/legal', async (req, res) => {
+  const record = await readAcceptance();
+  res.json({ version: LEGAL_VERSION, accepted: record?.version === LEGAL_VERSION, acceptedAt: record?.acceptedAt || null });
+});
+
+app.post('/api/legal/accept', async (req, res) => {
+  if (req.body?.version !== LEGAL_VERSION || req.body?.accepted !== true) {
+    return res.status(400).json({ error: 'Debes aceptar la versión vigente de los documentos legales' });
+  }
+  const record = {
+    version: LEGAL_VERSION,
+    acceptedAt: new Date().toISOString(),
+    documents: ['/legal/terminos.html', '/legal/privacidad.html', '/legal/aviso.html'],
+    userAgent: req.get('user-agent') || null
+  };
+  await fs.mkdir(path.dirname(ACCEPTANCE_FILE), { recursive: true });
+  await fs.writeFile(ACCEPTANCE_FILE, JSON.stringify(record, null, 2));
+  res.json({ accepted: true, acceptedAt: record.acceptedAt });
+});
+
+app.use(['/api/preview', '/api/chrome/open', '/api/ml'], async (req, res, next) => {
+  const record = await readAcceptance();
+  if (record?.version !== LEGAL_VERSION) {
+    return res.status(403).json({ error: 'Acepta los Términos y condiciones y la Política de privacidad para usar la aplicación' });
+  }
+  next();
+});
+
+app.post('/api/preview', async (req, res) => {
+  res.json({ property: await scrapeProperty(String(req.body?.url || '')) });
+});
+
+app.post('/api/chrome/open', async (req, res) => {
+  res.json(await chrome.openChrome());
+});
+
+app.get('/api/chrome/status', async (req, res) => {
+  const open = await chrome.isRunning();
+  res.json({ open, loggedIn: open ? await chrome.isLoggedIn() : false });
+});
+
+function startStream(res) {
+  // One JSON object per line so the page can update progress as each step starts.
+  res.setHeader('Content-Type', 'application/x-ndjson');
+  return obj => res.write(`${JSON.stringify(obj)}\n`);
+}
+
+async function requireSession() {
+  if (!(await chrome.isLoggedIn())) throw new Error('Abre Chrome e inicia sesión en Mercado Libre primero');
+}
+
+app.post('/api/ml/publish', async (req, res) => {
+  const user = auth.currentUser(req);
+  const property = await scrapeProperty(String(req.body?.url || ''));
+  await requireSession();
+  const alreadyPublished = await registry.isPublishedByUser(property.id, user);
+  if (alreadyPublished) throw new Error(`Ya publicaste esta propiedad el ${(await registry.getUserInventory(user))[property.id].publishedAt.slice(0, 10)}`);
+
+  const userProfile = auth.getUserProfile(user);
+
+  await registry.exclusive(async () => {
+    const send = startStream(res);
+    try {
+      const result = await publishProperty(property, progress => send({ type: 'progress', ...progress }), userProfile);
+      if (result.published) await registry.markPublished(property, result.url, user);
+      send({ type: 'result', ...result });
+    } catch (err) {
+      console.error(err);
+      send({ type: 'error', error: err.message });
+    }
+    res.end();
+  });
+});
+
+const MAX_BATCH = 50;
+const PAUSE_BETWEEN_MS = 10000;
+
+// Accepts either a list of property links (one per line) or a single plusval.com.do search URL.
+async function resolveBatch(source, count, published) {
+  const lines = String(source || '').split(/\s+/).map(s => s.trim()).filter(Boolean);
+  if (!lines.length) throw new Error('Pega uno o más links de propiedades, o un link de búsqueda de Plusval');
+
+  const ids = [], invalid = [], skipped = [];
+  for (const line of lines) {
+    try {
+      const id = extractPropertyId(line);
+      if (!ids.includes(id) && !skipped.includes(id)) (published[id] ? skipped : ids).push(id);
+    } catch {
+      invalid.push(line);
+    }
+  }
+  if (!ids.length && !skipped.length && lines.length === 1) {
+    const found = await listPropertyIds(lines[0], count, new Set(Object.keys(published)));
+    if (!found.length) throw new Error('No encontré propiedades nuevas en esa búsqueda');
+    return { ids: found, invalid: [], skipped: [], fromSearch: true };
+  }
+  return { ids: ids.slice(0, count), invalid, skipped, fromSearch: false };
+}
+
+app.post('/api/ml/batch', async (req, res) => {
+  const user = auth.currentUser(req);
+  const count = Math.min(MAX_BATCH, Math.max(1, Math.floor(Number(req.body?.count) || MAX_BATCH)));
+  await requireSession();
+  const userInventory = await registry.getUserInventory(user);
+  const plan = await resolveBatch(req.body?.source, count, userInventory);
+  if (!plan.ids.length) throw new Error('Todas esas propiedades ya están publicadas o no existen');
+
+  const userProfile = auth.getUserProfile(user);
+
+  await registry.exclusive(async () => {
+    const send = startStream(res);
+    let cancelled = false;
+    res.on('close', () => { cancelled = !res.writableFinished; });
+    send({ type: 'plan', ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
+
+    const summary = { published: 0, failed: 0 };
+    for (const [index, id] of plan.ids.entries()) {
+      if (cancelled) break;
+      send({ type: 'item-start', index, id });
+      try {
+        const property = await scrapeProperty(`https://plusval.com.do/propiedad/${id}`);
+        send({ type: 'item-info', index, id, title: property.title });
+        const result = await publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile);
+        if (result.published) {
+          await registry.markPublished(property, result.url, user);
+          summary.published++;
+          send({ type: 'item-done', index, id, status: 'published', url: result.url });
+        } else {
+          summary.failed++;
+          send({ type: 'item-done', index, id, status: 'failed', message: result.message, choice: result.choice });
+        }
+      } catch (err) {
+        console.error(err);
+        summary.failed++;
+        send({ type: 'item-done', index, id, status: 'failed', message: err.message });
+      }
+      // A pause between listings looks less like a bot and gives Mercado Libre time to settle.
+      if (index < plan.ids.length - 1 && !cancelled) await new Promise(r => setTimeout(r, PAUSE_BETWEEN_MS));
+    }
+    send({ type: 'batch-done', ...summary, cancelled });
+    res.end();
+  });
+});
+
+app.get('/api/inventory', async (req, res) => {
+  const user = auth.currentUser(req);
+  const inventory = await registry.getUserInventory(user);
+  const items = Object.entries(inventory).map(([id, data]) => ({
+    id,
+    title: data.title,
+    publishedAt: data.publishedAt,
+    mlUrl: data.mlUrl
+  }));
+  res.json({ user, items, count: items.length });
+});
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(400).json({ error: err.message });
+});
+
+const PORT = Number(process.env.PORT) || 3000;
+app.listen(PORT, '127.0.0.1', () => {
+  console.log(`ML Publisher en http://localhost:${PORT}`);
+});

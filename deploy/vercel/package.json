@@ -1,0 +1,6 @@
+{
+  "name": "ml-publisher-web",
+  "private": true,
+  "engines": { "node": "22.x" },
+  "dependencies": { "cheerio": "^1.2.0" }
+}
