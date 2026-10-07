@@ -299,7 +299,10 @@ async function renderChrome(error) {
     try {
       if (!session.open) await api('/api/chrome/open', {});
       await renderChrome();
-    } catch (err) { renderChrome(err.message); }
+    } catch (err) {
+      btn.disabled = false;
+      renderChrome(err.message);
+    }
   };
   box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn);
 }
