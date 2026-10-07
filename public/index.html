@@ -153,12 +153,24 @@
   .batch textarea { width: 100%; min-height: 120px; padding: 12px 14px; font: 15px/1.5 var(--font); color: var(--caoba);
     background: var(--coralina); border: 1.5px solid var(--linea); border-radius: 10px; resize: vertical; transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out); }
   .batch textarea:focus { outline: none; border-color: var(--mar); box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.1); }
+  .batch-textarea-actions { display: flex; gap: 8px; margin-bottom: 16px; }
+  .batch-textarea-actions button { flex: 1; min-height: 40px; padding: 8px 12px; font-size: 14px; border-radius: 8px; border: 1.5px solid var(--linea); background: var(--papel); cursor: pointer; transition: transform 160ms var(--ease-out), border-color 150ms var(--ease-out); }
+  .batch-textarea-actions button:active { transform: scale(0.97); }
+  .batch-textarea-actions button:hover { border-color: var(--mar); }
   .batch .hint { margin: 6px 0 16px; color: var(--caoba-suave); font-size: 14px; }
   .batch-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
   .batch-row .count { width: 120px; }
   .batch-row input[type=number] { width: 100%; min-height: 52px; padding: 12px 14px; font: inherit; color: var(--caoba);
     background: var(--coralina); border: 1.5px solid var(--linea); border-radius: 10px; transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out); }
   .batch-row input[type=number]:focus { outline: none; border-color: var(--mar); box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.1); }
+  .batch-result { position: relative; }
+  @media (max-width: 640px) {
+    .batch textarea { min-height: 160px; }
+    .batch-row { flex-direction: column; align-items: stretch; }
+    .batch-row .count { width: 100%; }
+    .batch-row button { width: 100%; }
+    .progress { position: sticky; top: 0; z-index: 5; background: var(--papel); padding: 12px 0; border-bottom: 1px solid var(--linea); }
+  }
   .batch-row button { flex: 1 1 220px; }
   .items { list-style: none; margin: 16px 0 0; padding: 0; }
   .items li { display: flex; gap: 12px; justify-content: space-between; align-items: baseline; flex-wrap: wrap; padding: 10px 0; border-top: 1px solid var(--linea); font-size: 15px; }
@@ -220,6 +232,10 @@
     <form class="batch" id="batchForm">
       <label for="batchSource">Links de propiedades o link de una búsqueda</label>
       <textarea id="batchSource" required placeholder="Un link por línea, o un solo link de búsqueda como plusval.com.do/apartamentos/venta"></textarea>
+      <div class="batch-textarea-actions">
+        <button type="button" id="batchPaste" title="Pegar desde portapapeles">📋 Pegar</button>
+        <button type="button" id="batchClear" title="Limpiar texto">🗑️ Limpiar</button>
+      </div>
       <p class="hint">Las propiedades que ya publicaste se saltan. Con un link de búsqueda tomo las primeras que aún no estén publicadas.</p>
       <div class="batch-row">
         <div class="count">
@@ -523,6 +539,25 @@ const countLabel = n => `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}`
 $('#batchCount').addEventListener('input', () => {
   const n = Math.max(1, Math.min(50, Number($('#batchCount').value) || 1));
   $('#batchBtn').textContent = countLabel(n);
+});
+
+$('#batchPaste').addEventListener('click', async e => {
+  e.preventDefault();
+  try {
+    const text = await navigator.clipboard.readText();
+    $('#batchSource').value = text;
+    $('#batchSource').focus();
+  } catch (err) {
+    alert('No se pudo leer el portapapeles. Copia y pega manualmente.');
+  }
+});
+
+$('#batchClear').addEventListener('click', e => {
+  e.preventDefault();
+  if (confirm('¿Limpiar todos los links?')) {
+    $('#batchSource').value = '';
+    $('#batchSource').focus();
+  }
 });
 
 if ('serviceWorker' in navigator) {
