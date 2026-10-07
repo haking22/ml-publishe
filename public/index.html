@@ -99,6 +99,13 @@
   .published { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .published strong { color: var(--ok); }
 
+  .share-btn { min-height: 44px; width: 44px; padding: 10px; border-radius: 50%; background: var(--papel); border: 1.5px solid var(--linea); display: flex; align-items: center; justify-content: center; flex: none; font-size: 20px; }
+  .share-btn:hover { background: #F5F6F4; transform: scale(1.1); }
+  .share-btn:active { transform: scale(0.95); }
+  .share-toast { position: fixed; bottom: 24px; left: 16px; right: 16px; max-width: 300px; padding: 12px 14px; background: var(--caoba); color: var(--papel); border-radius: 8px; font-size: 14px; z-index: 100; animation: slideUp 200ms var(--ease-out), slideDown 200ms var(--ease-out) 2800ms forwards; }
+  @keyframes slideUp { from { transform: translateY(100px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+  @keyframes slideDown { from { transform: translateY(0); opacity: 1; } to { transform: translateY(100px); opacity: 0; } }
+
   /* Phones: the publish action lives in a fixed bottom bar so it is always reachable. */
   @media (max-width: 640px) {
     h1 { font-size: 20px; }
@@ -304,7 +311,9 @@ function renderProperty(p, url) {
         el('div', {},
           el('div', { className: 'price', textContent: `${currency}${fmt(p.price) ?? '—'}` }),
           el('h2', { className: 'title', textContent: p.title })),
-        renderPublish(url)),
+        el('div', { style: 'display: flex; gap: 8px; flex-direction: column; align-items: flex-start;' },
+          renderPublish(url),
+          shareProperty(p))),
       el('ul', { className: 'facts' }, ...facts.map(f => el('li', { textContent: f }))),
       el('p', { className: 'where', textContent: [p.location.sector, p.location.city].filter(Boolean).join(', ') }),
       el('p', { className: 'disclaimer', textContent: 'Revisa la publicación en Mercado Libre después de crearla: el precio, la ubicación, el tipo de aviso y sus cargos son tu responsabilidad.' }),
@@ -369,6 +378,29 @@ async function streamPublish(url, onEvent) {
     buffer = lines.pop();
     lines.filter(Boolean).forEach(line => onEvent(JSON.parse(line)));
   }
+}
+
+function shareProperty(p) {
+  const btn = el('button', { type: 'button', className: 'share-btn', title: 'Compartir propiedad', textContent: '↗' });
+  btn.onclick = async () => {
+    const text = `${p.title}\n${p.location.city}\n${p.price.toLocaleString('es-DO')} ${p.currency === 'USD' ? 'USD' : 'RD$'}`;
+    const data = { title: 'Propiedad', text, url: window.location.href };
+
+    if (navigator.share) {
+      try { await navigator.share(data); }
+      catch (e) { if (e.name !== 'AbortError') showToast('Error compartiendo'); }
+    } else {
+      await navigator.clipboard.writeText(`${text}\n${window.location.href}`);
+      showToast('Copiado al portapapeles');
+    }
+  };
+  return btn;
+}
+
+function showToast(msg) {
+  const toast = el('div', { className: 'share-toast', textContent: msg });
+  document.body.appendChild(toast);
+  setTimeout(() => toast.remove(), 3000);
 }
 
 function renderPublish(url) {
