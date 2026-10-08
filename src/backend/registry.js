@@ -1,44 +1,114 @@
-const fs = require('node:fs/promises');
-const path = require('node:path');
+const db = require('./db');
 
-const FILE = path.join(__dirname, '..', '..', 'data', 'inventory.json');
-
-async function readAll() {
+/**
+ * Get all published properties for a user
+ */
+async function getUserInventory(userId) {
   try {
-    return JSON.parse(await fs.readFile(FILE, 'utf8'));
-  } catch {
-    return {};
+    const result = await db.query(
+      'SELECT * FROM inventory WHERE user_id = $1 AND deleted_at IS NULL ORDER BY published_at DESC',
+      [userId]
+    );
+    return result.rows;
+  } catch (err) {
+    console.error('Get inventory error:', err.message);
+    return [];
   }
 }
 
-async function getUserInventory(user) {
-  const all = await readAll();
-  return all[user] || {};
-}
-
-async function markPublished(property, mlUrl, user) {
-  const all = await readAll();
-  if (!all[user]) all[user] = {};
-  all[user][property.id] = { title: property.title, sourceUrl: property.sourceUrl, mlUrl, publishedAt: new Date().toISOString() };
-  await fs.mkdir(path.dirname(FILE), { recursive: true });
-  await fs.writeFile(FILE, JSON.stringify(all, null, 2));
-}
-
-async function isPublishedByUser(propertyId, user) {
-  const inventory = await getUserInventory(user);
-  return Boolean(inventory[propertyId]);
-}
-
-// Only one Chrome automation can run at a time; two would fight over the same browser profile.
-let busy = false;
-async function exclusive(fn) {
-  if (busy) throw new Error('Ya hay una publicación en curso. Espera a que termine.');
-  busy = true;
+/**
+ * Check if property is already published by user
+ */
+async function isPublishedByUser(propertyId, userId) {
   try {
-    return await fn();
-  } finally {
-    busy = false;
+    const result = await db.query(
+      'SELECT 1 FROM inventory WHERE user_id = $1 AND property_id = $2 AND deleted_at IS NULL',
+      [userId, propertyId]
+    );
+    return result.rows.length > 0;
+  } catch (err) {
+    console.error('Check published error:', err.message);
+    return false;
   }
 }
 
-module.exports = { readAll, markPublished, exclusive, getUserInventory, isPublishedByUser };
+/**
+ * Record a published property in inventory
+ */
+async function markPublished(userId, propertyId, title, sourceUrl, mlUrl, mlItemId = null) {
+  try {
+    await db.query(
+      `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, ml_item_id, published_at)
+       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+       ON CONFLICT (user_id, property_id) DO UPDATE SET
+       ml_url = $5, ml_item_id = $6, published_at = CURRENT_TIMESTAMP`,
+      [userId, propertyId, title, sourceUrl, mlUrl, mlItemId]
+    );
+    return true;
+  } catch (err) {
+    console.error('Mark published error:', err.message);
+    return false;
+  }
+}
+
+/**
+ * Create a publishing job (replaces busy flag)
+ * Jobs are processed asynchronously by the Mac worker
+ */
+async function createPublishingJob(userId, propertyUrl) {
+  try {
+    const result = await db.query(
+      'INSERT INTO publishing_jobs (user_id, property_url, status) VALUES ($1, $2, $3) RETURNING id',
+      [userId, propertyUrl, 'pending']
+    );
+    return { ok: true, jobId: result.rows[0].id };
+  } catch (err) {
+    console.error('Create job error:', err.message);
+    return { ok: false, error: 'Error creando trabajo' };
+  }
+}
+
+/**
+ * Get pending jobs for Mac worker to process
+ */
+async function getPendingJobs() {
+  try {
+    const result = await db.query(
+      'SELECT id, user_id, property_url FROM publishing_jobs WHERE status = $1 ORDER BY created_at ASC LIMIT 10',
+      ['pending']
+    );
+    return result.rows;
+  } catch (err) {
+    console.error('Get pending jobs error:', err.message);
+    return [];
+  }
+}
+
+/**
+ * Update job status (pending → processing → completed/failed)
+ */
+async function updateJobStatus(jobId, status, result = null, errorMessage = null) {
+  try {
+    await db.query(
+      `UPDATE publishing_jobs
+       SET status = $1, result = $2, error_message = $3,
+           started_at = CASE WHEN status = $4 THEN CURRENT_TIMESTAMP ELSE started_at END,
+           completed_at = CASE WHEN $1 IN ('completed', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END
+       WHERE id = $5`,
+      [status, result ? JSON.stringify(result) : null, errorMessage, 'pending', jobId]
+    );
+    return true;
+  } catch (err) {
+    console.error('Update job status error:', err.message);
+    return false;
+  }
+}
+
+module.exports = {
+  getUserInventory,
+  isPublishedByUser,
+  markPublished,
+  createPublishingJob,
+  getPendingJobs,
+  updateJobStatus
+};
