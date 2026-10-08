@@ -22,7 +22,7 @@ function verifyPassword(password, stored) {
 
 function secret() {
   const s = process.env.SESSION_SECRET;
-  if (!s || s.length < 32) throw new Error('Falta SESSION_SECRET (mínimo 32 caracteres)');
+  if (!s || s.length < 32) throw new Error('SESSION_SECRET requerido (mínimo 32 caracteres)');
   return s;
 }
 
