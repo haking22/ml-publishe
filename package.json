@@ -8,6 +8,9 @@
     "dev": "node --watch-path=src src/backend/server.js",
     "start": "node src/backend/server.js",
     "migrate": "node scripts/db/migrate.js",
+    "migrate:json": "node scripts/db/migrate-from-json.js",
+    "test": "node --test --test-concurrency=1 tests/",
+    "set-user-password": "node scripts/db/set-user-password.js",
     "set-password": "node scripts/set-password.js"
   },
   "engines": {

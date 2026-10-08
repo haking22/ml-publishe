@@ -7,7 +7,7 @@ const { Pool } = require('pg');
 async function startTestPg({ port = 54329 } = {}) {
   const EmbeddedPostgres = require('embedded-postgres').default;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mlpub-pg-'));
-  const server = new EmbeddedPostgres({ databaseDir: dir, user: 'postgres', password: 'test', port, persistent: false });
+  const server = new EmbeddedPostgres({ databaseDir: dir, user: 'postgres', password: 'test', port, persistent: false, onLog: () => {}, onError: () => {} });
   await server.initialise();
   await server.start();
   await server.createDatabase('mlpub_test');

@@ -25,4 +25,4 @@ Safety:
 
 Not migrated: `legal-acceptance.json` (global, not per user; the server still reads it from file) and `published.json` (legacy duplicate of inventory).
 
-Security note: all three current users share one identical password hash (same password). Have each user change it after migration (`npm run set-password`, needs updating to the DB; see DEPLOYMENT.md).
+Security note: all three current users share one identical password hash (same password). Have each user change it after migration (`npm run set-user-password -- <username>`).
