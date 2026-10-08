@@ -12,18 +12,25 @@ const auth = require('./auth');
 const ml = require('./services/mercado-libre');
 const { processJobs } = require('./services/job-processor');
 
+const { corsMiddleware } = require('./cors');
+
 const app = express();
+// Railway and most hosts terminate TLS in a proxy; trust it so secure cookies and req.ip work.
+app.set('trust proxy', 1);
+app.use(corsMiddleware());
 app.use(express.json());
 
-const PUBLIC_PATHS = ['/login.html', '/api/login', '/api/logout'];
+app.get('/healthz', (req, res) => res.json({ ok: true }));
+
+const PUBLIC_PATHS = ['/login.html', '/api/login', '/api/logout', '/healthz'];
 app.use((req, res, next) => {
   if (PUBLIC_PATHS.includes(req.path) || req.path.startsWith('/legal/') || auth.currentUser(req)) return next();
   if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Inicia sesión para continuar' });
   res.redirect('/login.html');
 });
 
-app.post('/api/login', (req, res) => {
-  const result = auth.login(req, String(req.body?.user || ''), String(req.body?.password || ''));
+app.post('/api/login', async (req, res) => {
+  const result = await auth.login(req, String(req.body?.user || ''), String(req.body?.password || ''));
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   res.setHeader('Set-Cookie', result.cookie);
   res.json({ ok: true });
@@ -36,30 +43,31 @@ app.post('/api/logout', async (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/session', (req, res) => {
+app.get('/api/session', async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'No estás loggeado' });
-  const profile = auth.getUserProfile(user);
+  const profile = await auth.getUserProfile(user);
   res.json({
-    user,
+    user: profile?.username || String(user),
+    userId: user,
     phone: profile?.phone || '',
     whatsapp: profile?.whatsapp || ''
   });
 });
 
-app.get('/api/profile', (req, res) => {
+app.get('/api/profile', async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'No estás loggeado' });
-  const profile = auth.getUserProfile(user);
-  res.json(profile || { phone: '', whatsapp: '' });
+  const profile = await auth.getUserProfile(user);
+  res.json({ phone: profile?.phone || '', whatsapp: profile?.whatsapp || '' });
 });
 
-app.post('/api/profile', (req, res) => {
+app.post('/api/profile', async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'No estás loggeado' });
   const phone = String(req.body?.phone || '').trim();
   const whatsapp = String(req.body?.whatsapp || '').trim();
-  if (auth.saveUserProfile(user, phone, whatsapp)) {
+  if (await auth.saveUserProfile(user, phone, whatsapp)) {
     res.json({ ok: true });
   } else {
     res.status(500).json({ error: 'Error guardando perfil' });
@@ -85,7 +93,7 @@ app.get('/api/auth/start', (req, res) => {
     client_id: process.env.ML_CLIENT_ID,
     response_type: 'code',
     redirect_uri: process.env.ML_REDIRECT_URI,
-    state: user,
+    state: auth.createToken(user),
   });
   const authUrl = `https://auth.mercadolibre.com.do/authorization?${params}`;
   res.json({ authUrl });
@@ -93,12 +101,14 @@ app.get('/api/auth/start', (req, res) => {
 
 app.get('/api/auth/callback', async (req, res) => {
   const { code, error, state } = req.query;
-  const userId = parseInt(state);
+  // state is a signed session token, so a callback cannot be forged for another user.
+  const userId = auth.readToken(state);
+  const sessionUser = auth.currentUser(req);
 
   if (error) {
     return res.redirect(`/?error=ml_${error}`);
   }
-  if (!code || !userId) {
+  if (!code || !userId || (sessionUser && sessionUser !== userId)) {
     return res.redirect('/?error=invalid_callback');
   }
 
@@ -316,11 +326,11 @@ app.post('/api/ml/batch', async (req, res) => {
 app.get('/api/inventory', async (req, res) => {
   const user = auth.currentUser(req);
   const inventory = await registry.getUserInventory(user);
-  const items = Object.entries(inventory).map(([id, data]) => ({
-    id,
-    title: data.title,
-    publishedAt: data.publishedAt,
-    mlUrl: data.mlUrl
+  const items = inventory.map(row => ({
+    id: row.property_id,
+    title: row.title,
+    publishedAt: row.published_at,
+    mlUrl: row.ml_url
   }));
   res.json({ user, items, count: items.length });
 });
@@ -331,12 +341,21 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = Number(process.env.PORT) || 3000;
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`ML Publisher en http://localhost:${PORT}`);
-});
+// 0.0.0.0 so the container/host (Railway) can route traffic in; override with HOST=127.0.0.1 for local-only.
+const HOST = process.env.HOST || '0.0.0.0';
 
-// Start job processor in background
-processJobs().catch(err => {
-  console.error('Job processor fatal error:', err);
-  process.exit(1);
-});
+function start() {
+  const server = app.listen(PORT, HOST, () => {
+    console.log(`ML Publisher escuchando en ${HOST}:${PORT}`);
+  });
+  // Start job processor in background
+  processJobs().catch(err => {
+    console.error('Job processor fatal error:', err);
+    process.exit(1);
+  });
+  return server;
+}
+
+if (require.main === module) start();
+
+module.exports = { app, start };
