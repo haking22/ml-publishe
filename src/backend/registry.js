@@ -37,12 +37,15 @@ async function isPublishedByUser(propertyId, userId) {
  */
 async function markPublished(userId, propertyId, title, sourceUrl, mlUrl, mlItemId = null) {
   try {
+    // JS-generated timestamps (not CURRENT_TIMESTAMP) so they compare correctly with
+    // client timestamps in the sync service. synced_at lets other devices pull this change.
+    const now = new Date();
     await db.query(
-      `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, ml_item_id, published_at)
-       VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+      `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, ml_item_id, published_at, updated_at, synced_at, deleted_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7, NULL)
        ON CONFLICT (user_id, property_id) DO UPDATE SET
-       ml_url = $5, ml_item_id = $6, published_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP`,
-      [userId, propertyId, title, sourceUrl, mlUrl, mlItemId]
+       title = $3, source_url = $4, ml_url = $5, ml_item_id = $6, published_at = $7, updated_at = $7, synced_at = $7, deleted_at = NULL`,
+      [userId, propertyId, title, sourceUrl, mlUrl, mlItemId, now]
     );
     return true;
   } catch (err) {
@@ -89,13 +92,14 @@ async function getPendingJobs() {
  */
 async function updateJobStatus(jobId, status, result = null, errorMessage = null) {
   try {
+    // Explicit casts: PostgreSQL cannot infer one type for $1 when it is both assigned and used in IN (...).
     await db.query(
       `UPDATE publishing_jobs
-       SET status = $1, result = $2, error_message = $3,
-           started_at = CASE WHEN status = $4 THEN CURRENT_TIMESTAMP ELSE started_at END,
-           completed_at = CASE WHEN $1 IN ('completed', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END
-       WHERE id = $5`,
-      [status, result ? JSON.stringify(result) : null, errorMessage, 'pending', jobId]
+       SET status = $1::varchar, result = $2::jsonb, error_message = $3::text,
+           started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+           completed_at = CASE WHEN $1::varchar IN ('completed', 'failed') THEN CURRENT_TIMESTAMP ELSE NULL END
+       WHERE id = $4`,
+      [status, result ? JSON.stringify(result) : null, errorMessage, jobId]
     );
     return true;
   } catch (err) {
@@ -104,7 +108,28 @@ async function updateJobStatus(jobId, status, result = null, errorMessage = null
   }
 }
 
+/**
+ * Jobs belonging to a user (never other users' jobs).
+ */
+async function getUserJob(userId, jobId) {
+  const result = await db.query(
+    'SELECT id, property_url, status, error_message, result, attempts, created_at, completed_at FROM publishing_jobs WHERE id = $1 AND user_id = $2',
+    [jobId, userId]
+  );
+  return result.rows[0] || null;
+}
+
+async function listUserJobs(userId, limit = 50) {
+  const result = await db.query(
+    'SELECT id, property_url, status, error_message, result, attempts, created_at, completed_at FROM publishing_jobs WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2',
+    [userId, limit]
+  );
+  return result.rows;
+}
+
 module.exports = {
+  getUserJob,
+  listUserJobs,
   getUserInventory,
   isPublishedByUser,
   markPublished,

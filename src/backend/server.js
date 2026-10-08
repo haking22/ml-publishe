@@ -11,6 +11,7 @@ const registry = require('./registry');
 const auth = require('./auth');
 const ml = require('./services/mercado-libre');
 const { processJobs } = require('./services/job-processor');
+const { syncInventory } = require('./services/sync');
 
 const { corsMiddleware } = require('./cors');
 
@@ -18,7 +19,7 @@ const app = express();
 // Railway and most hosts terminate TLS in a proxy; trust it so secure cookies and req.ip work.
 app.set('trust proxy', 1);
 app.use(corsMiddleware());
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
@@ -163,6 +164,22 @@ app.post('/api/ml/publish', async (req, res) => {
     console.error('Job creation error:', err.message);
     res.status(400).json({ error: err.message });
   }
+});
+
+app.get('/api/ml/jobs', async (req, res) => {
+  const userId = auth.currentUser(req);
+  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
+  res.json({ jobs: await registry.listUserJobs(userId) });
+});
+
+app.get('/api/ml/jobs/:id', async (req, res) => {
+  const userId = auth.currentUser(req);
+  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'id inválido' });
+  const job = await registry.getUserJob(userId, id);
+  if (!job) return res.status(404).json({ error: 'Trabajo no encontrado' });
+  res.json({ job });
 });
 
 app.use(express.static(path.join(__dirname, '..', '..', 'public')));
@@ -333,6 +350,18 @@ app.get('/api/inventory', async (req, res) => {
     mlUrl: row.ml_url
   }));
   res.json({ user, items, count: items.length });
+});
+
+app.post('/api/sync/inventory', async (req, res) => {
+  const userId = auth.currentUser(req);
+  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
+  try {
+    res.json(await syncInventory(userId, req.body || {}));
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Sync error:', err.message);
+    res.status(500).json({ error: 'Error sincronizando inventario' });
+  }
 });
 
 app.use((err, req, res, next) => {

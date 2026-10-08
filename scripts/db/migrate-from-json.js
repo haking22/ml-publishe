@@ -124,11 +124,11 @@ async function migrateData(client, usersJson, inventoryJson, { dryRun = false, l
 
     for (const i of inventory) {
       const ins = await client.query(
-        `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, published_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, published_at, updated_at, synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (user_id, property_id) DO NOTHING
          RETURNING id`,
-        [ids.get(i.username), i.propertyId, i.title, i.sourceUrl, i.mlUrl, i.publishedAt, i.publishedAt || new Date()]
+        [ids.get(i.username), i.propertyId, i.title, i.sourceUrl, i.mlUrl, i.publishedAt, i.publishedAt || new Date(), new Date()]
       );
       if (ins.rows[0]) stats.inventoryInserted++; else stats.inventorySkipped++;
     }

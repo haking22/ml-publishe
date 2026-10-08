@@ -51,6 +51,15 @@ async function exchangeCodeForToken(code) {
   return httpRequest(AUTH_URL, '/oauth/token', 'POST', body);
 }
 
+async function refreshAccessToken(refreshToken) {
+  return httpRequest(AUTH_URL, '/oauth/token', 'POST', {
+    grant_type: 'refresh_token',
+    client_id: process.env.ML_CLIENT_ID,
+    client_secret: process.env.ML_CLIENT_SECRET,
+    refresh_token: refreshToken,
+  });
+}
+
 async function getUserInfo(accessToken) {
   return httpRequest(BASE_URL, '/users/me', 'GET', null, {
     Authorization: `Bearer ${accessToken}`,
@@ -114,6 +123,7 @@ function buildAttributes(propertyData) {
 
 module.exports = {
   exchangeCodeForToken,
+  refreshAccessToken,
   getUserInfo,
   publishItem,
 };

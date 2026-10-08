@@ -46,7 +46,8 @@ function decrypt(encrypted) {
   try {
     const [ivB64, ciphertextHex, authTagB64] = encrypted.split(':');
 
-    if (!ivB64 || !ciphertextHex || !authTagB64) {
+    // ciphertext may legitimately be empty (encrypting ''), but iv and tag must exist
+    if (!ivB64 || ciphertextHex === undefined || !authTagB64) {
       throw new Error('Invalid encrypted format');
     }
 

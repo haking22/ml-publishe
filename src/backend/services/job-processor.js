@@ -53,31 +53,18 @@ async function processJob(job) {
   console.log(`[JobProcessor] Processing job ${job.id} for user ${job.user_id}`);
 
   try {
-    const mlAccount = await auth.getMlAccount(job.user_id);
+    let mlAccount = await auth.getMlAccount(job.user_id);
     if (!mlAccount) {
       throw new Error('Usuario no tiene cuenta de Mercado Libre conectada');
     }
+    mlAccount = await ensureFreshToken(job.user_id, mlAccount);
 
     const propertyUrl = job.property_url;
     const scraper = require('./scraper');
     const property = await scraper.scrapeProperty(propertyUrl);
 
-    const itemData = {
-      title: property.title,
-      category_id: 'MLC1384',
-      price: property.price,
-      currency_id: 'DOP',
-      description: property.description,
-      pictures: (property.images || []).map(url => ({ url })),
-      location: {
-        address_name: property.location?.address || '',
-        city_name: property.location?.city || '',
-        province_name: property.location?.province || '',
-      },
-      attributes: buildAttributes(property),
-    };
-
-    const publishResult = await ml.publishItem(itemData, mlAccount.accessToken);
+    // ml.publishItem builds the Mercado Libre payload from the scraped property itself.
+    const publishResult = await ml.publishItem(property, mlAccount.accessToken);
 
     await registry.markPublished(
       job.user_id,
@@ -105,21 +92,17 @@ async function processJob(job) {
   }
 }
 
-function buildAttributes(property) {
-  const attrs = [];
-  if (property.bedrooms) {
-    attrs.push({ id: 'BEDROOMS', value_name: String(property.bedrooms) });
-  }
-  if (property.bathrooms) {
-    attrs.push({ id: 'BATHROOMS', value_name: String(property.bathrooms) });
-  }
-  if (property.parking) {
-    attrs.push({ id: 'PARKING', value_name: String(property.parking) });
-  }
-  if (property.coveredArea) {
-    attrs.push({ id: 'HOUSE_SIZE', value_name: String(property.coveredArea) });
-  }
-  return attrs;
+const REFRESH_MARGIN_MS = 60 * 1000;
+
+/** Refresh the ML access token when it is expired or about to expire. */
+async function ensureFreshToken(userId, account) {
+  const expiresAt = account.expiresAt ? new Date(account.expiresAt).getTime() : 0;
+  if (expiresAt - Date.now() > REFRESH_MARGIN_MS) return account;
+  if (!account.refreshToken) throw new Error('Token de Mercado Libre expirado y sin refresh token; reconecta la cuenta');
+  const t = await ml.refreshAccessToken(account.refreshToken);
+  if (!t?.access_token) throw new Error('No se pudo renovar el token de Mercado Libre; reconecta la cuenta');
+  await auth.saveMlAccount(userId, account.mlUserId, t.access_token, t.refresh_token || account.refreshToken, t.expires_in);
+  return { ...account, accessToken: t.access_token, refreshToken: t.refresh_token || account.refreshToken };
 }
 
 function delay(ms) {
@@ -128,4 +111,7 @@ function delay(ms) {
 
 module.exports = {
   processJobs,
+  acquirePendingJob,
+  processJob,
+  ensureFreshToken,
 };
