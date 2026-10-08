@@ -41,7 +41,7 @@ async function markPublished(userId, propertyId, title, sourceUrl, mlUrl, mlItem
       `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, ml_item_id, published_at)
        VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
        ON CONFLICT (user_id, property_id) DO UPDATE SET
-       ml_url = $5, ml_item_id = $6, published_at = CURRENT_TIMESTAMP`,
+       ml_url = $5, ml_item_id = $6, published_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP`,
       [userId, propertyId, title, sourceUrl, mlUrl, mlItemId]
     );
     return true;

@@ -10,6 +10,7 @@ const registry = require('./registry');
 
 const auth = require('./auth');
 const ml = require('./services/mercado-libre');
+const { processJobs } = require('./services/job-processor');
 
 const app = express();
 app.use(express.json());
@@ -75,6 +76,8 @@ const mlAuthRouter = (req, res, next) => {
 };
 
 app.get('/api/auth/start', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
   if (!process.env.ML_CLIENT_ID) {
     return res.status(500).json({ error: 'ML_CLIENT_ID no configurado' });
   }
@@ -82,81 +85,72 @@ app.get('/api/auth/start', (req, res) => {
     client_id: process.env.ML_CLIENT_ID,
     response_type: 'code',
     redirect_uri: process.env.ML_REDIRECT_URI,
+    state: user,
   });
   const authUrl = `https://auth.mercadolibre.com.do/authorization?${params}`;
   res.json({ authUrl });
 });
 
 app.get('/api/auth/callback', async (req, res) => {
-  const { code, error } = req.query;
+  const { code, error, state } = req.query;
+  const userId = parseInt(state);
+
   if (error) {
-    return res.status(400).json({ error: `Mercado Libre: ${error}` });
+    return res.redirect(`/?error=ml_${error}`);
   }
-  if (!code) {
-    return res.status(400).json({ error: 'No code provided' });
+  if (!code || !userId) {
+    return res.redirect('/?error=invalid_callback');
   }
+
   try {
     const tokenResponse = await ml.exchangeCodeForToken(code);
     const userInfo = await ml.getUserInfo(tokenResponse.access_token);
 
-    // Aquí redirigiríamos al usuario pero como es una SPA, devolvemos el token
-    // El frontend debe guardar esto de forma segura
-    res.json({
-      access_token: tokenResponse.access_token,
-      user_id: userInfo.id,
-    });
+    await auth.saveMlAccount(
+      userId,
+      userInfo.id,
+      tokenResponse.access_token,
+      tokenResponse.refresh_token || '',
+      tokenResponse.expires_in
+    );
+
+    res.redirect('/?ml_connected=true');
   } catch (err) {
     console.error('OAuth callback error:', err.message);
-    res.status(400).json({ error: 'Failed to authenticate with Mercado Libre' });
+    res.redirect('/?error=ml_auth_failed');
   }
 });
 
-app.use(mlAuthRouter);
+app.get('/api/ml/status', async (req, res) => {
+  const userId = auth.currentUser(req);
+  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
 
-app.post('/api/ml/connect', (req, res) => {
-  const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
-
-  const { access_token, user_id } = req.body;
-  if (!access_token || !user_id) {
-    return res.status(400).json({ error: 'Falta access_token o user_id' });
-  }
-
-  if (auth.saveUserProfile(user, null, null, access_token, user_id)) {
-    res.json({ ok: true, connected: true });
-  } else {
-    res.status(500).json({ error: 'Error guardando token' });
-  }
-});
-
-app.get('/api/ml/status', (req, res) => {
-  const user = auth.currentUser(req);
-  const mlToken = auth.getMercadoLibreToken(user);
-  const mlUserId = auth.getMercadoLibreUserId(user);
+  const mlAccount = await auth.getMlAccount(userId);
   res.json({
-    connected: !!mlToken,
-    userId: mlUserId || null,
+    connected: !!mlAccount,
+    userId: mlAccount?.mlUserId || null,
   });
 });
 
 app.post('/api/ml/publish', async (req, res) => {
-  const user = auth.currentUser(req);
-  const mlToken = auth.getMercadoLibreToken(user);
+  const userId = auth.currentUser(req);
+  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
 
-  if (!mlToken) {
+  const mlAccount = await auth.getMlAccount(userId);
+  if (!mlAccount) {
     return res.status(401).json({ error: 'No conectado a Mercado Libre' });
   }
 
-  const propertyData = req.body;
-  if (!propertyData.title || !propertyData.price) {
-    return res.status(400).json({ error: 'Falta título o precio' });
+  const { propertyUrl } = req.body;
+  if (!propertyUrl) {
+    return res.status(400).json({ error: 'Falta propertyUrl' });
   }
 
   try {
-    const result = await ml.publishItem(propertyData, mlToken);
-    res.json({ success: true, itemId: result.id, url: result.permalink });
+    const job = await registry.createPublishingJob(userId, propertyUrl);
+    res.json({ ok: job.ok, jobId: job.jobId, error: job.error });
   } catch (err) {
-    console.error('Publish error:', err.message);
+    console.error('Job creation error:', err.message);
     res.status(400).json({ error: err.message });
   }
 });
@@ -339,4 +333,10 @@ app.use((err, req, res, next) => {
 const PORT = Number(process.env.PORT) || 3000;
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`ML Publisher en http://localhost:${PORT}`);
+});
+
+// Start job processor in background
+processJobs().catch(err => {
+  console.error('Job processor fatal error:', err);
+  process.exit(1);
 });
