@@ -240,6 +240,8 @@ async function fillMissingLocation(page, property) {
     asked = true;
     if (!(await pickLoose(page, '#city-trigger', city))) throw askUser('la ciudad', city);
   }
+  // The neighborhood list often unlocks a few seconds after the city is picked: give it time before asking the user.
+  if (asked) await page.waitForTimeout(3000);
   if (await isEmpty('#neighborhood-trigger')) {
     asked = true;
     if (!(await pickLoose(page, '#neighborhood-trigger', sector))) throw askUser('el barrio', sector);
