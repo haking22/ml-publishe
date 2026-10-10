@@ -1,13 +1,10 @@
 /**
- * Phase 8 production test suite.
- *
- * Runs the real Express app against a real PostgreSQL (embedded-postgres, no
- * external server needed). Mercado Libre HTTP calls and the plusval scraper
- * are replaced with in-process fakes; nothing leaves the machine.
+ * Test suite for the Express app, run against a real PostgreSQL (embedded-postgres,
+ * no external server needed).
  *
  *   npm test
  */
-const { test, describe, before, after, beforeEach, afterEach } = require('node:test');
+const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const os = require('node:os');
@@ -22,14 +19,10 @@ const SESSION_SECRET = 'test-session-secret-0123456789abcdef0123';
 process.env.DATABASE_URL = `postgresql://postgres:test@localhost:${PG_PORT}/mlpub_test`;
 process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET = SESSION_SECRET;
-process.env.ENCRYPTION_KEY = crypto.randomBytes(32).toString('base64');
-process.env.ML_CLIENT_ID = 'test-client-id';
-process.env.ML_CLIENT_SECRET = 'test-client-secret';
-process.env.ML_REDIRECT_URI = 'http://localhost/api/auth/callback';
 process.env.CORS_ORIGINS = 'https://app.example.com, https://other.example.com/';
 
 let pg, server, base;
-let auth, db, registry, ml, scraper, jobs, sync, cryptoSvc, migrator, syncLocal;
+let auth, db, registry;
 
 // ---- helpers ----
 async function http(method, url, { body, cookie, headers = {}, redirect = 'manual', raw } = {}) {
@@ -57,35 +50,11 @@ async function makeUser(password = 'correct-horse-battery') {
   return { id: created.userId, username, password, cookie };
 }
 
-async function connectMl(userId, { expiresInSec = 21600, refresh = 'refresh-1' } = {}) {
-  await auth.saveMlAccount(userId, 'ML123', 'access-1', refresh, expiresInSec);
-}
-
-function patch(obj, name, fn) {
-  const original = obj[name];
-  obj[name] = fn;
-  return () => { obj[name] = original; };
-}
-
-const iso = ms => new Date(ms).toISOString();
-const T0 = Date.now() - 3600_000; // one hour ago
-const item = (id, over = {}) => ({
-  propertyId: String(id), title: `Prop ${id}`, sourceUrl: `https://plusval.com.do/propiedad/${id}`,
-  mlUrl: `https://inmueble.mercadolibre.com.do/MRD-${id}`, publishedAt: iso(T0), updatedAt: iso(T0), ...over,
-});
-
 before(async () => {
   pg = await startTestPg({ port: PG_PORT });
   db = require('../src/backend/db');
   auth = require('../src/backend/auth');
   registry = require('../src/backend/registry');
-  ml = require('../src/backend/services/mercado-libre');
-  scraper = require('../src/backend/services/scraper');
-  jobs = require('../src/backend/services/job-processor');
-  sync = require('../src/backend/services/sync');
-  cryptoSvc = require('../src/backend/crypto');
-  migrator = require('../scripts/db/migrate-from-json');
-  syncLocal = require('../scripts/sync-local');
   const { app } = require('../src/backend/server');
   server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   base = `http://127.0.0.1:${server.address().port}`;
@@ -106,7 +75,7 @@ describe('Auth', () => {
   });
 
   test('API requires login (401) and pages redirect to login', async () => {
-    for (const p of ['/api/session', '/api/profile', '/api/inventory', '/api/ml/status']) {
+    for (const p of ['/api/session', '/api/profile', '/api/inventory', '/api/ml/batch']) {
       assert.equal((await http('GET', p)).status, 401, p);
     }
     const page = await http('GET', '/index.html');
@@ -216,239 +185,6 @@ describe('Auth', () => {
 });
 
 // =====================================================================
-describe('OAuth (Mercado Libre)', () => {
-  let restore = [];
-  beforeEach(() => { restore.forEach(f => f()); restore = []; });
-
-  const mockMl = (tokenResp, userInfo = { id: 987654 }) => {
-    restore.push(patch(ml, 'exchangeCodeForToken', async code => { if (code === 'boom') throw new Error('ML down'); return tokenResp; }));
-    restore.push(patch(ml, 'getUserInfo', async () => userInfo));
-  };
-  const stateOf = async cookie => {
-    const r = await http('GET', '/api/auth/start', { cookie });
-    return { r, state: r.json?.authUrl ? new URL(r.json.authUrl).searchParams.get('state') : null };
-  };
-
-  test('start requires login', async () => {
-    assert.equal((await http('GET', '/api/auth/start')).status, 401);
-  });
-
-  test('start builds an auth URL with client id and a signed state bound to the user', async () => {
-    const u = await makeUser();
-    const { r, state } = await stateOf(u.cookie);
-    assert.equal(r.status, 200);
-    const url = new URL(r.json.authUrl);
-    assert.equal(url.hostname, 'auth.mercadolibre.com.do');
-    assert.equal(url.searchParams.get('client_id'), 'test-client-id');
-    assert.equal(auth.readToken(state), u.id);
-  });
-
-  test('callback stores encrypted tokens and status reports connected', async () => {
-    mockMl({ access_token: 'AT-secret', refresh_token: 'RT-secret', expires_in: 21600 });
-    const u = await makeUser();
-    const { state } = await stateOf(u.cookie);
-    const cb = await http('GET', `/api/auth/callback?code=abc&state=${encodeURIComponent(state)}`, { cookie: u.cookie });
-    assert.equal(cb.status, 302);
-    assert.equal(cb.headers.get('location'), '/?ml_connected=true');
-
-    const row = (await db.query('SELECT * FROM ml_accounts WHERE user_id = $1', [u.id])).rows[0];
-    assert.ok(row, 'account saved');
-    assert.ok(!row.access_token_encrypted.includes('AT-secret'), 'access token not stored in plaintext');
-    assert.ok(!row.refresh_token_encrypted.includes('RT-secret'), 'refresh token not stored in plaintext');
-    const acc = await auth.getMlAccount(u.id);
-    assert.equal(acc.accessToken, 'AT-secret');
-    assert.equal(acc.refreshToken, 'RT-secret');
-
-    const status = await http('GET', '/api/ml/status', { cookie: u.cookie });
-    assert.deepEqual(status.json, { connected: true, userId: '987654' });
-  });
-
-  test('status is not connected for a user without an account', async () => {
-    const u = await makeUser();
-    assert.equal((await http('GET', '/api/ml/status', { cookie: u.cookie })).json.connected, false);
-  });
-
-  test('forged state (raw user id) is rejected and nothing is saved', async () => {
-    mockMl({ access_token: 'x', refresh_token: 'y', expires_in: 100 });
-    const victim = await makeUser();
-    const attacker = await makeUser();
-    const cb = await http('GET', `/api/auth/callback?code=abc&state=${victim.id}`, { cookie: attacker.cookie });
-    assert.equal(cb.headers.get('location'), '/?error=invalid_callback');
-    assert.equal((await db.query('SELECT 1 FROM ml_accounts WHERE user_id = $1', [victim.id])).rowCount, 0);
-  });
-
-  test("another user's valid state cannot be replayed from a different session", async () => {
-    mockMl({ access_token: 'x', refresh_token: 'y', expires_in: 100 });
-    const a = await makeUser(), b = await makeUser();
-    const { state } = await stateOf(a.cookie);
-    const cb = await http('GET', `/api/auth/callback?code=abc&state=${encodeURIComponent(state)}`, { cookie: b.cookie });
-    assert.equal(cb.headers.get('location'), '/?error=invalid_callback');
-  });
-
-  test('callback edge cases: ML error param, missing code, exchange failure', async () => {
-    const u = await makeUser();
-    const { state } = await stateOf(u.cookie);
-    const enc = encodeURIComponent(state);
-    assert.equal((await http('GET', `/api/auth/callback?error=access_denied&state=${enc}`, { cookie: u.cookie })).headers.get('location'), '/?error=ml_access_denied');
-    assert.equal((await http('GET', `/api/auth/callback?state=${enc}`, { cookie: u.cookie })).headers.get('location'), '/?error=invalid_callback');
-    mockMl({}, {});
-    assert.equal((await http('GET', `/api/auth/callback?code=boom&state=${enc}`, { cookie: u.cookie })).headers.get('location'), '/?error=ml_auth_failed');
-  });
-
-  test('crypto: roundtrip, random IV, tamper detection', () => {
-    const a = cryptoSvc.encrypt('token'), b = cryptoSvc.encrypt('token');
-    assert.notEqual(a, b);
-    assert.equal(cryptoSvc.decrypt(a), 'token');
-    assert.equal(cryptoSvc.decrypt(cryptoSvc.encrypt('')), '');
-    const parts = a.split(':');
-    parts[1] = parts[1].slice(0, -2) + (parts[1].endsWith('00') ? '11' : '00');
-    assert.throws(() => cryptoSvc.decrypt(parts.join(':')));
-  });
-});
-
-// =====================================================================
-describe('Job queue and publishing', () => {
-  let restore = [];
-  const prop = id => ({ id: String(id), title: `Casa ${id}`, price: 100, description: 'd', images: ['https://img/1.jpg'], bedrooms: 3 });
-  beforeEach(async () => {
-    restore.forEach(f => f()); restore = [];
-    await db.query('DELETE FROM publishing_jobs');
-  });
-
-  test('POST /api/ml/publish: auth, ML connection and input validation', async () => {
-    assert.equal((await http('POST', '/api/ml/publish', { body: { propertyUrl: 'x' } })).status, 401);
-    const u = await makeUser();
-    assert.equal((await http('POST', '/api/ml/publish', { cookie: u.cookie, body: { propertyUrl: 'https://p/1' } })).status, 401, 'not connected to ML');
-    await connectMl(u.id);
-    assert.equal((await http('POST', '/api/ml/publish', { cookie: u.cookie, body: {} })).status, 400);
-    const ok = await http('POST', '/api/ml/publish', { cookie: u.cookie, body: { propertyUrl: 'https://plusval.com.do/propiedad/1' } });
-    assert.equal(ok.status, 200);
-    assert.ok(ok.json.ok && ok.json.jobId);
-    const job = (await db.query('SELECT * FROM publishing_jobs WHERE id = $1', [ok.json.jobId])).rows[0];
-    assert.equal(job.status, 'pending');
-    assert.equal(job.user_id, u.id);
-  });
-
-  test('job status endpoints: own jobs only, 404 for others, 400 for bad ids, 401 anonymous', async () => {
-    const a = await makeUser(), b = await makeUser();
-    const jobId = (await registry.createPublishingJob(a.id, 'https://p/status')).jobId;
-    const own = await http('GET', `/api/ml/jobs/${jobId}`, { cookie: a.cookie });
-    assert.equal(own.status, 200);
-    assert.equal(own.json.job.status, 'pending');
-    assert.equal((await http('GET', `/api/ml/jobs/${jobId}`, { cookie: b.cookie })).status, 404, 'other user cannot see it');
-    assert.equal((await http('GET', '/api/ml/jobs/abc', { cookie: a.cookie })).status, 400);
-    assert.equal((await http('GET', '/api/ml/jobs/999999', { cookie: a.cookie })).status, 404);
-    assert.equal((await http('GET', `/api/ml/jobs/${jobId}`)).status, 401);
-    assert.deepEqual((await http('GET', '/api/ml/jobs', { cookie: a.cookie })).json.jobs.map(j => j.id), [jobId]);
-    assert.deepEqual((await http('GET', '/api/ml/jobs', { cookie: b.cookie })).json.jobs, []);
-  });
-
-  test('acquirePendingJob is FIFO, locks the job, and never hands out the same job twice', async () => {
-    const u = await makeUser();
-    const j1 = (await registry.createPublishingJob(u.id, 'https://p/1')).jobId;
-    const j2 = (await registry.createPublishingJob(u.id, 'https://p/2')).jobId;
-    const a = await jobs.acquirePendingJob();
-    assert.equal(a.id, j1);
-    assert.ok(a.locked_at);
-    const b = await jobs.acquirePendingJob();
-    assert.equal(b.id, j2, 'locked job is skipped');
-    assert.equal(await jobs.acquirePendingJob(), null);
-  });
-
-  test('concurrent workers never process the same job twice', async () => {
-    const u = await makeUser();
-    for (let i = 0; i < 6; i++) await registry.createPublishingJob(u.id, `https://p/${i}`);
-    const got = await Promise.all(Array.from({ length: 6 }, () => jobs.acquirePendingJob()));
-    const ids = got.filter(Boolean).map(j => j.id);
-    assert.equal(new Set(ids).size, ids.length, 'no duplicates');
-  });
-
-  test('successful job publishes via ML, records inventory and completes', async () => {
-    const u = await makeUser(); await connectMl(u.id);
-    let seen;
-    restore.push(patch(scraper, 'scrapeProperty', async url => prop(77)));
-    restore.push(patch(ml, 'publishItem', async (p, token) => { seen = { p, token }; return { id: 'MRD1', permalink: 'https://inmueble.mercadolibre.com.do/MRD-1' }; }));
-    const id = (await registry.createPublishingJob(u.id, 'https://plusval.com.do/propiedad/77')).jobId;
-    await jobs.processJob(await jobs.acquirePendingJob());
-
-    assert.equal(seen.token, 'access-1');
-    assert.equal(seen.p.id, '77', 'publishItem receives the scraped property (regression: used to get a prebuilt payload)');
-    const job = (await db.query('SELECT * FROM publishing_jobs WHERE id = $1', [id])).rows[0];
-    assert.equal(job.status, 'completed');
-    assert.equal(job.result.id, 'MRD1');
-    assert.ok(job.completed_at);
-    assert.ok(await registry.isPublishedByUser('77', u.id));
-    const inv = await http('GET', '/api/inventory', { cookie: u.cookie });
-    assert.equal(inv.json.count, 1);
-    assert.equal(inv.json.items[0].mlUrl, 'https://inmueble.mercadolibre.com.do/MRD-1');
-  });
-
-  test('failing job is retried then marked failed with the error message', async () => {
-    const u = await makeUser(); await connectMl(u.id);
-    restore.push(patch(scraper, 'scrapeProperty', async () => prop(5)));
-    restore.push(patch(ml, 'publishItem', async () => { throw new Error('ML rejected item'); }));
-    const id = (await registry.createPublishingJob(u.id, 'https://p/5')).jobId;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const j = await jobs.acquirePendingJob();
-      assert.ok(j, `attempt ${attempt} acquirable`);
-      await jobs.processJob(j);
-    }
-    const job = (await db.query('SELECT * FROM publishing_jobs WHERE id = $1', [id])).rows[0];
-    assert.equal(job.status, 'failed');
-    assert.match(job.error_message, /ML rejected item/);
-    assert.equal(await jobs.acquirePendingJob(), null, 'failed job is not picked up again');
-    assert.ok(!(await registry.isPublishedByUser('5', u.id)));
-  });
-
-  test('job for a user without ML account fails cleanly', async () => {
-    const u = await makeUser();
-    const id = (await registry.createPublishingJob(u.id, 'https://p/9')).jobId;
-    for (let i = 0; i < 3; i++) await jobs.processJob(await jobs.acquirePendingJob());
-    const job = (await db.query('SELECT * FROM publishing_jobs WHERE id = $1', [id])).rows[0];
-    assert.equal(job.status, 'failed');
-    assert.match(job.error_message, /Mercado Libre/);
-  });
-
-  test('scraper failure is recorded as a job error', async () => {
-    const u = await makeUser(); await connectMl(u.id);
-    restore.push(patch(scraper, 'scrapeProperty', async () => { throw new Error('plusval unreachable'); }));
-    const id = (await registry.createPublishingJob(u.id, 'https://p/3')).jobId;
-    for (let i = 0; i < 3; i++) await jobs.processJob(await jobs.acquirePendingJob());
-    const job = (await db.query('SELECT * FROM publishing_jobs WHERE id = $1', [id])).rows[0];
-    assert.match(job.error_message, /plusval unreachable/);
-  });
-
-  test('expired access token is refreshed before publishing and persisted', async () => {
-    const u = await makeUser(); await connectMl(u.id, { expiresInSec: -10 });
-    let tokenUsed;
-    restore.push(patch(ml, 'refreshAccessToken', async rt => { assert.equal(rt, 'refresh-1'); return { access_token: 'access-NEW', refresh_token: 'refresh-NEW', expires_in: 21600 }; }));
-    restore.push(patch(scraper, 'scrapeProperty', async () => prop(11)));
-    restore.push(patch(ml, 'publishItem', async (p, token) => { tokenUsed = token; return { id: 'M', permalink: 'https://x/y' }; }));
-    await registry.createPublishingJob(u.id, 'https://p/11');
-    await jobs.processJob(await jobs.acquirePendingJob());
-    assert.equal(tokenUsed, 'access-NEW');
-    const acc = await auth.getMlAccount(u.id);
-    assert.equal(acc.accessToken, 'access-NEW');
-    assert.equal(acc.refreshToken, 'refresh-NEW');
-  });
-
-  test('expired token without a refresh token fails with a reconnect message', async () => {
-    const u = await makeUser(); await connectMl(u.id, { expiresInSec: -10, refresh: '' });
-    await registry.createPublishingJob(u.id, 'https://p/12');
-    for (let i = 0; i < 3; i++) await jobs.processJob(await jobs.acquirePendingJob());
-    const job = (await db.query('SELECT * FROM publishing_jobs WHERE user_id = $1', [u.id])).rows[0];
-    assert.match(job.error_message, /reconecta/);
-  });
-
-  test('valid token is not refreshed', async () => {
-    const u = await makeUser(); await connectMl(u.id);
-    restore.push(patch(ml, 'refreshAccessToken', async () => { throw new Error('should not refresh'); }));
-    const acc = await auth.getMlAccount(u.id);
-    assert.equal((await jobs.ensureFreshToken(u.id, acc)).accessToken, 'access-1');
-  });
-});
-
-// =====================================================================
 describe('Inventory', () => {
   test('inventory is isolated per user', async () => {
     const a = await makeUser(), b = await makeUser();
@@ -481,276 +217,6 @@ describe('Inventory', () => {
 });
 
 // =====================================================================
-describe('Sync', () => {
-  const push = (u, body) => http('POST', '/api/sync/inventory', { cookie: u.cookie, body });
-  const row = async (u, id) => (await db.query('SELECT * FROM inventory WHERE user_id = $1 AND property_id = $2', [u.id, id])).rows[0];
-
-  test('requires authentication', async () => {
-    assert.equal((await http('POST', '/api/sync/inventory', { body: { items: [] } })).status, 401);
-  });
-
-  test('empty sync returns an empty result and a cursor', async () => {
-    const u = await makeUser();
-    const r = await push(u, {});
-    assert.equal(r.status, 200);
-    assert.deepEqual([r.json.applied, r.json.conflicts, r.json.rejected, r.json.serverItems], [[], [], [], []]);
-    assert.ok(Date.parse(r.json.cursor) < Date.parse(r.json.serverTime));
-  });
-
-  test('new client items are inserted and keep the client updatedAt', async () => {
-    const u = await makeUser();
-    const r = await push(u, { items: [item(1), item(2)] });
-    assert.deepEqual(r.json.applied.sort(), ['1', '2']);
-    assert.equal((await row(u, '1')).updated_at.getTime(), T0);
-  });
-
-  test('newer client edit wins over the server', async () => {
-    const u = await makeUser();
-    await push(u, { items: [item(1)] });
-    const r = await push(u, { items: [item(1, { title: 'Edited', updatedAt: iso(T0 + 1000) })] });
-    assert.deepEqual(r.json.applied, ['1']);
-    assert.equal((await row(u, '1')).title, 'Edited');
-  });
-
-  test('older client edit loses and the server version is returned as a conflict', async () => {
-    const u = await makeUser();
-    await push(u, { items: [item(1, { title: 'Server', updatedAt: iso(T0 + 5000) })] });
-    const r = await push(u, { items: [item(1, { title: 'Stale', updatedAt: iso(T0) })] });
-    assert.deepEqual(r.json.applied, []);
-    assert.equal(r.json.conflicts.length, 1);
-    assert.equal(r.json.conflicts[0].winner, 'server');
-    assert.equal(r.json.conflicts[0].server.title, 'Server');
-    assert.equal((await row(u, '1')).title, 'Server');
-  });
-
-  test('identical timestamp is a no-op (idempotent re-sync, no conflict)', async () => {
-    const u = await makeUser();
-    await push(u, { items: [item(1)] });
-    const r = await push(u, { items: [item(1)] });
-    assert.deepEqual([r.json.applied, r.json.conflicts], [[], []]);
-  });
-
-  test('equal timestamp with different content: server wins deterministically', async () => {
-    const u = await makeUser();
-    await push(u, { items: [item(1, { title: 'A' })] });
-    await push(u, { items: [item(1, { title: 'B' })] });
-    assert.equal((await row(u, '1')).title, 'A');
-  });
-
-  test('a newer delete wins; an older delete loses; a newer edit resurrects', async () => {
-    const u = await makeUser();
-    await push(u, { items: [item(1), item(2, { updatedAt: iso(T0 + 9000) })] });
-    const r = await push(u, { items: [
-      item(1, { deleted: true, updatedAt: iso(T0 + 1000) }),
-      item(2, { deleted: true, updatedAt: iso(T0 + 1000) }),
-    ] });
-    assert.deepEqual(r.json.applied, ['1']);
-    assert.equal(r.json.conflicts[0].propertyId, '2');
-    assert.ok((await row(u, '1')).deleted_at);
-    assert.equal((await row(u, '2')).deleted_at, null);
-    // edit newer than the delete brings it back
-    await push(u, { items: [item(1, { title: 'Back', updatedAt: iso(T0 + 2000) })] });
-    assert.equal((await row(u, '1')).deleted_at, null);
-    assert.equal((await row(u, '1')).title, 'Back');
-  });
-
-  test('server-side deletion is propagated to the client as deleted:true', async () => {
-    const u = await makeUser();
-    await push(u, { items: [item(1)] });
-    const r = await push(u, { items: [item(1, { updatedAt: iso(T0 - 1000) })] });
-    assert.equal(r.json.conflicts[0].server.deleted, false);
-    await db.query('UPDATE inventory SET deleted_at = NOW(), updated_at = $2, synced_at = NOW() WHERE user_id = $1', [u.id, new Date(T0 + 7000)]);
-    const pull = await push(u, { items: [], since: iso(T0) });
-    assert.equal(pull.json.serverItems[0].deleted, true);
-  });
-
-  test('pull returns only changes after the cursor and never echoes what the client just sent', async () => {
-    const u = await makeUser();
-    const first = await push(u, { items: [item(1), item(2)] });
-    // second device pushes item 3 and sees 1,2 on first full pull
-    const full = await push(u, { items: [] });
-    assert.deepEqual(full.json.serverItems.map(i => i.propertyId).sort(), ['1', '2']);
-    await new Promise(r => setTimeout(r, 20));
-    await push(u, { items: [item(3)] });
-    const since = await push(u, { items: [item(4)], since: first.json.serverTime });
-    assert.deepEqual(since.json.serverItems.map(i => i.propertyId), ['3'], 'only item 3 is new for this client; 4 was just sent');
-    assert.deepEqual(since.json.applied, ['4']);
-  });
-
-  test('clock skew: a device with a lagging clock does not make another device miss its change', async () => {
-    const u = await makeUser();
-    const deviceBCursor = (await push(u, {})).json.serverTime; // B synced just now
-    await new Promise(r => setTimeout(r, 20));
-    // Device A has an old clock: its edit is stamped 10 minutes before B's cursor.
-    await push(u, { items: [item(1, { updatedAt: iso(Date.now() - 600_000) })] });
-    const b = await push(u, { items: [], since: deviceBCursor });
-    assert.deepEqual(b.json.serverItems.map(i => i.propertyId), ['1']);
-  });
-
-  test('per-item validation rejects bad items but applies the good ones', async () => {
-    const u = await makeUser();
-    const r = await push(u, { items: [
-      item(1),
-      item('', {}),
-      item(2, { updatedAt: 'not-a-date' }),
-      item(3, { updatedAt: iso(Date.now() + 3600_000) }),
-      item(4, { mlUrl: 'javascript:alert(1)' }),
-      item(5, { title: 'x'.repeat(501) }),
-      item(1),
-      'string-item',
-      null,
-      { propertyId: 'z' },
-    ] });
-    assert.equal(r.status, 200);
-    assert.deepEqual(r.json.applied, ['1']);
-    assert.equal(r.json.rejected.length, 9);
-    assert.ok(r.json.rejected.some(x => /futuro/.test(x.error)));
-    assert.ok(r.json.rejected.some(x => /duplicado/.test(x.error)));
-    assert.ok(r.json.rejected.some(x => /http/.test(x.error)));
-  });
-
-  test('request-level validation returns 400', async () => {
-    const u = await makeUser();
-    assert.equal((await push(u, { items: 'nope' })).status, 400);
-    assert.equal((await push(u, { items: [], since: 'garbage' })).status, 400);
-    const big = Array.from({ length: sync.MAX_ITEMS + 1 }, (_, i) => item(i));
-    const r = await push(u, { items: big });
-    assert.equal(r.status, 400);
-    assert.match(r.json.error, /Máximo/);
-  });
-
-  test('users can only affect their own inventory (body userId is ignored)', async () => {
-    const a = await makeUser(), b = await makeUser();
-    await push(a, { items: [item(1, { title: 'A-owned' })] });
-    await push(b, { userId: a.id, user_id: a.id, items: [item(1, { title: 'B-owned', updatedAt: iso(T0 + 9999) })] });
-    assert.equal((await row(a, '1')).title, 'A-owned');
-    assert.equal((await row(b, '1')).title, 'B-owned');
-    const pullB = await push(b, {});
-    assert.deepEqual(pullB.json.serverItems.map(i => i.title), ['B-owned']);
-  });
-
-  test('items published through the job queue are visible to sync pulls', async () => {
-    const u = await makeUser();
-    const cursor = (await push(u, {})).json.serverTime;
-    await new Promise(r => setTimeout(r, 20));
-    await registry.markPublished(u.id, 'J1', 'From job', 'https://s', 'https://m', 'M');
-    const r = await push(u, { since: cursor });
-    assert.deepEqual(r.json.serverItems.map(i => i.propertyId), ['J1']);
-  });
-
-  test('local client helpers: toSyncItems / mergeServer', () => {
-    const local = { 10: { title: 'L', sourceUrl: 'https://s', mlUrl: 'https://m', publishedAt: iso(T0) } };
-    const items = syncLocal.toSyncItems(local);
-    assert.equal(items[0].updatedAt, iso(T0), 'falls back to publishedAt');
-    const merged = syncLocal.mergeServer(local, [
-      { propertyId: '11', title: 'S', sourceUrl: 'https://s2', mlUrl: 'https://m2', publishedAt: iso(T0), updatedAt: iso(T0 + 1) },
-      { propertyId: '10', deleted: true },
-    ]);
-    assert.deepEqual(Object.keys(merged), ['11']);
-    assert.deepEqual(syncLocal.toSyncItems(undefined), []);
-  });
-});
-
-// =====================================================================
-describe('JSON to PostgreSQL migration', () => {
-  const users = () => ({
-    alice: { password: auth.hashPassword('alice-password-1'), phone: '8091', whatsapp: '8092' },
-    Bob: { password: auth.hashPassword('bob-password-22') },
-  });
-  const inventory = () => ({
-    alice: { 100: { title: 'T1', sourceUrl: 'https://s/100', mlUrl: 'https://m/100', publishedAt: '2026-10-01T10:00:00.000Z' }, 101: { title: 'T2', publishedAt: '2026-10-02T10:00:00.000Z' } },
-    ghost: { 1: { title: 'orphan' } },
-  });
-  const counts = async c => (await c.query('SELECT (SELECT COUNT(*)::int FROM users) AS u, (SELECT COUNT(*)::int FROM inventory) AS i')).rows[0];
-  let c;
-  beforeEach(async () => { await pg.reset(); c = await pg.pool.connect(); });
-  afterEach(() => { c?.release(); c = null; });
-
-  test('validation: bad hash, duplicates (case-insensitive), invalid date, non-object', () => {
-    const v = migrator.validate(
-      { a: { password: 'plain' }, B: { password: auth.hashPassword('x') }, b: { password: auth.hashPassword('x') } },
-      { B: { 1: { publishedAt: 'bogus' } } }
-    );
-    assert.ok(v.errors.some(e => /formato/.test(e)));
-    assert.ok(v.errors.some(e => /duplicado/.test(e)));
-    assert.ok(v.errors.some(e => /publishedAt/.test(e)));
-    assert.ok(migrator.validate([], {}).errors.length);
-    assert.ok(migrator.validate({}, 'x').errors.length);
-  });
-
-  test('validation errors abort before touching the database', async () => {
-    await assert.rejects(migrator.migrateData(c, { a: { password: 'bad' } }, {}), /Validación falló/);
-    assert.deepEqual(await counts(c), { u: 0, i: 0 });
-  });
-
-  test('dry run executes fully but changes nothing', async () => {
-    const stats = await migrator.migrateData(c, users(), inventory(), { dryRun: true });
-    assert.equal(stats.usersInserted, 2);
-    assert.equal(stats.inventoryInserted, 2);
-    assert.deepEqual(await counts(c), { u: 0, i: 0 });
-  });
-
-  test('real run migrates users (lower-cased), inventory, skips orphans with a warning', async () => {
-    const logs = [];
-    const stats = await migrator.migrateData(c, users(), inventory(), { log: m => logs.push(m) });
-    assert.deepEqual([stats.usersInserted, stats.inventoryInserted, stats.warnings], [2, 2, 1]);
-    assert.ok(logs.some(l => /ghost/.test(l)));
-    const names = (await c.query('SELECT username FROM users ORDER BY username')).rows.map(r => r.username);
-    assert.deepEqual(names, ['alice', 'bob']);
-    const phone = (await c.query("SELECT phone, whatsapp FROM users WHERE username = 'alice'")).rows[0];
-    assert.deepEqual(phone, { phone: '8091', whatsapp: '8092' });
-  });
-
-  test('migrated users can log in with their original password', async () => {
-    await migrator.migrateData(c, users(), inventory());
-    const ok = await http('POST', '/api/login', { body: { user: 'alice', password: 'alice-password-1' } });
-    assert.equal(ok.status, 200);
-    const bad = await http('POST', '/api/login', { body: { user: 'alice', password: 'wrong-password-1' } });
-    assert.equal(bad.status, 401);
-  });
-
-  test('migrated inventory is syncable (synced_at set) and idempotent on re-run', async () => {
-    await migrator.migrateData(c, users(), inventory());
-    const again = await migrator.migrateData(c, users(), inventory());
-    assert.deepEqual([again.usersInserted, again.usersSkipped, again.inventoryInserted, again.inventorySkipped], [0, 2, 0, 2]);
-    assert.deepEqual(await counts(c), { u: 2, i: 2 });
-    assert.equal((await c.query('SELECT COUNT(*)::int n FROM inventory WHERE synced_at IS NULL')).rows[0].n, 0);
-  });
-
-  test('existing users are never overwritten', async () => {
-    await c.query("INSERT INTO users (username, password_hash) VALUES ('alice', 'keep-me')");
-    await migrator.migrateData(c, users(), inventory());
-    assert.equal((await c.query("SELECT password_hash FROM users WHERE username = 'alice'")).rows[0].password_hash, 'keep-me');
-  });
-
-  test('a failure midway rolls everything back', async () => {
-    let inventoryInserts = 0;
-    const flaky = {
-      query: (sql, params) => {
-        if (/INSERT INTO inventory/.test(sql) && ++inventoryInserts === 2) return Promise.reject(new Error('disk full'));
-        return c.query(sql, params);
-      },
-    };
-    await assert.rejects(migrator.migrateData(flaky, users(), inventory()), /disk full/);
-    assert.deepEqual(await counts(c), { u: 0, i: 0 });
-  });
-
-  test('parseArgs handles flags and rejects unknown ones', () => {
-    assert.equal(migrator.parseArgs(['--dry-run']).dryRun, true);
-    assert.equal(migrator.parseArgs(['--users', '/tmp/u.json']).users, '/tmp/u.json');
-    assert.throws(() => migrator.parseArgs(['--wat']));
-  });
-
-  test('the real data files validate cleanly (if present)', () => {
-    const fs = require('node:fs');
-    const dir = path.join(__dirname, '..', 'data');
-    if (!fs.existsSync(path.join(dir, 'users.json'))) return;
-    const v = migrator.validate(JSON.parse(fs.readFileSync(path.join(dir, 'users.json'))), JSON.parse(fs.readFileSync(path.join(dir, 'inventory.json'))));
-    assert.deepEqual(v.errors, []);
-  });
-});
-
-// =====================================================================
 describe('Server configuration', () => {
   test('CORS: allowed origin gets credentialed headers (trailing slash/space in config tolerated)', async () => {
     for (const origin of ['https://app.example.com', 'https://other.example.com']) {
@@ -768,7 +234,7 @@ describe('Server configuration', () => {
   });
 
   test('CORS: preflight 204 for allowed, 403 for unknown; no Origin is untouched', async () => {
-    const pre = (origin) => http('OPTIONS', '/api/sync/inventory', { headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' } });
+    const pre = (origin) => http('OPTIONS', '/api/inventory', { headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' } });
     const ok = await pre('https://app.example.com');
     assert.equal(ok.status, 204);
     assert.match(ok.headers.get('access-control-allow-methods'), /POST/);
@@ -821,5 +287,127 @@ describe('Server configuration', () => {
     } finally {
       child.kill('SIGTERM');
     }
+  });
+});
+
+describe('Listing lifecycle', () => {
+  const realFetch = global.fetch;
+  let plusvalStatus = 200;
+  before(() => {
+    // Plusval is simulated; requests to the test server and everything else go through.
+    global.fetch = (url, opts) => String(url).includes('plusval.com.do')
+      ? Promise.resolve(plusvalStatus === 200 ? new Response('<html><h1>Apartamento en Naco</h1></html>', { status: 200 }) : new Response('', { status: plusvalStatus }))
+      : realFetch(url, opts);
+  });
+  after(() => { global.fetch = realFetch; });
+
+  const ML_URL = 'https://apartamento.mercadolibre.com.do/MRD-760757266-apartamentos-en-los-restauradores-_JM';
+  async function publish(user, id, mlUrl = ML_URL) {
+    await registry.markPublished(user.id, id, `Propiedad ${id}`, `https://plusval.com.do/propiedad/${id}`, mlUrl);
+  }
+  const ageDays = (user, id, days) => db.query(
+    "UPDATE inventory SET published_at = NOW() - ($3 || ' days')::interval WHERE user_id = $1 AND property_id = $2", [user.id, id, String(days)]);
+
+  test('a property is due for validation 30 days after publication, not before', async () => {
+    const u = await makeUser();
+    await publish(u, '9001'); await publish(u, '9002');
+    await ageDays(u, '9001', 31); await ageDays(u, '9002', 10);
+    const due = (await registry.getDueForValidation(30)).filter(r => r.user_id === u.id).map(r => r.property_id);
+    assert.deepEqual(due, ['9001']);
+  });
+
+  test('validating resets the clock for another 30 days', async () => {
+    const u = await makeUser();
+    await publish(u, '9101'); await ageDays(u, '9101', 45);
+    assert.equal((await registry.getDueForValidation(30)).some(r => r.user_id === u.id), true);
+    await registry.markValidation(u.id, '9101', 'available');
+    assert.equal((await registry.getDueForValidation(30)).some(r => r.user_id === u.id), false);
+    assert.equal((await registry.getItem(u.id, '9101')).plusval_status, 'available');
+  });
+
+  test('closing removes the property from the inventory and republishing restores it clean', async () => {
+    const u = await makeUser();
+    await publish(u, '9201');
+    await registry.markValidation(u.id, '9201', 'unavailable');
+    await registry.markPaused(u.id, '9201');
+    await registry.markClosed(u.id, '9201');
+    assert.equal((await registry.getUserInventory(u.id)).length, 0);
+    assert.equal(await registry.isPublishedByUser('9201', u.id), false);
+    await publish(u, '9201');
+    const row = await registry.getItem(u.id, '9201');
+    assert.equal(row.paused_at, null);
+    assert.equal(row.ml_closed_at, null);
+    assert.equal(row.plusval_status, null);
+  });
+
+  test('pause and delete require login', async () => {
+    assert.equal((await http('POST', '/api/listings/pause', { body: { propertyId: '1' } })).status, 401);
+    assert.equal((await http('POST', '/api/listings/delete', { body: { propertyId: '1' } })).status, 401);
+  });
+
+  test('pause: unknown property is 404', async () => {
+    const u = await makeUser();
+    await http('POST', '/api/legal/accept', { cookie: u.cookie, body: { version: '1.0', accepted: true } });
+    const res = await http('POST', '/api/listings/pause', { cookie: u.cookie, body: { propertyId: '424242' } });
+    assert.equal(res.status, 404);
+  });
+
+  test('pause: a property still listed on Plusval is never touched', async () => {
+    const u = await makeUser();
+    await http('POST', '/api/legal/accept', { cookie: u.cookie, body: { version: '1.0', accepted: true } });
+    await publish(u, '9301');
+    plusvalStatus = 200;
+    const res = await http('POST', '/api/listings/pause', { cookie: u.cookie, body: { propertyId: '9301' } });
+    assert.equal(res.status, 409);
+    assert.match(res.json.error, /sigue disponible/);
+    const row = await registry.getItem(u.id, '9301');
+    assert.equal(row.paused_at, null);
+    assert.equal(row.plusval_status, 'available');
+  });
+
+  test('pause: an unreachable Plusval is not treated as "gone"', async () => {
+    const u = await makeUser();
+    await http('POST', '/api/legal/accept', { cookie: u.cookie, body: { version: '1.0', accepted: true } });
+    await publish(u, '9302');
+    plusvalStatus = 500;
+    const res = await http('POST', '/api/listings/pause', { cookie: u.cookie, body: { propertyId: '9302' } });
+    plusvalStatus = 200;
+    assert.equal(res.status, 409);
+    assert.equal((await registry.getItem(u.id, '9302')).plusval_status, 'unknown');
+  });
+
+  test('delete: needs the listing paused first', async () => {
+    const u = await makeUser();
+    await http('POST', '/api/legal/accept', { cookie: u.cookie, body: { version: '1.0', accepted: true } });
+    await publish(u, '9303');
+    plusvalStatus = 404;
+    const res = await http('POST', '/api/listings/delete', { cookie: u.cookie, body: { propertyId: '9303' } });
+    plusvalStatus = 200;
+    assert.equal(res.status, 409);
+    assert.match(res.json.error, /pausar/);
+    assert.equal((await registry.getUserInventory(u.id)).length, 1);
+  });
+
+  test('a listing without its Mercado Libre code cannot be acted on', async () => {
+    const u = await makeUser();
+    await http('POST', '/api/legal/accept', { cookie: u.cookie, body: { version: '1.0', accepted: true } });
+    await publish(u, '9304', null);
+    plusvalStatus = 404;
+    const res = await http('POST', '/api/listings/pause', { cookie: u.cookie, body: { propertyId: '9304' } });
+    plusvalStatus = 200;
+    assert.equal(res.status, 422);
+  });
+
+  test('validation saves each result on the property', async () => {
+    const u = await makeUser();
+    await publish(u, '9401');
+    plusvalStatus = 404;
+    const res = await fetch(`${base}/api/inventory/validate`, { method: 'POST', headers: { Cookie: u.cookie, 'Content-Type': 'application/json' }, body: '{}' });
+    plusvalStatus = 200;
+    const events = (await res.text()).trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(events.at(-1).unavailable, 1);
+    const row = await registry.getItem(u.id, '9401');
+    assert.equal(row.plusval_status, 'unavailable');
+    assert.ok(row.last_validated_at);
   });
 });

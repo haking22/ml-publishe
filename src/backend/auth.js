@@ -90,7 +90,7 @@ async function login(req, username, password) {
     return { ok: true, userId: user.id, cookie: sessionCookie(req, createToken(user.id), SESSION_HOURS * 3600) };
   } catch (err) {
     console.error('Login error:', err.message);
-    return { ok: false, status: 500, error: 'Error en servidor' };
+    return { ok: false, status: 500, error: 'No pudimos iniciar sesión. Intenta de nuevo en un momento.' };
   }
 }
 
@@ -109,7 +109,7 @@ async function createUser(username, password, whatsapp = null) {
       return { ok: false, error: 'El usuario ya existe' };
     }
     console.error('Create user error:', err.message);
-    return { ok: false, error: 'Error creando usuario' };
+    return { ok: false, error: 'No pudimos crear el usuario. Intenta de nuevo en un momento.' };
   }
 }
 
@@ -135,47 +135,6 @@ async function saveUserProfile(userId, phone, whatsapp) {
 
 const logoutCookie = req => sessionCookie(req, '', 0);
 
-async function saveMlAccount(userId, mlUserId, accessToken, refreshToken, expiresIn = 21600) {
-  const crypto = require('./crypto');
-  try {
-    const expiresAt = new Date(Date.now() + expiresIn * 1000);
-    const result = await db.query(
-      `INSERT INTO ml_accounts (user_id, ml_user_id, access_token_encrypted, refresh_token_encrypted, expires_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (user_id) DO UPDATE SET
-       ml_user_id = $2, access_token_encrypted = $3, refresh_token_encrypted = $4, expires_at = $5,
-       updated_at = CURRENT_TIMESTAMP`,
-      [userId, mlUserId, crypto.encrypt(accessToken), crypto.encrypt(refreshToken), expiresAt]
-    );
-    return { ok: true };
-  } catch (err) {
-    console.error('Save ML account error:', err.message);
-    return { ok: false, error: 'Error guardando cuenta de Mercado Libre' };
-  }
-}
-
-async function getMlAccount(userId) {
-  const crypto = require('./crypto');
-  try {
-    const result = await db.query(
-      'SELECT * FROM ml_accounts WHERE user_id = $1',
-      [userId]
-    );
-    if (!result.rows[0]) return null;
-
-    const account = result.rows[0];
-    return {
-      mlUserId: account.ml_user_id,
-      accessToken: crypto.decrypt(account.access_token_encrypted),
-      refreshToken: crypto.decrypt(account.refresh_token_encrypted),
-      expiresAt: account.expires_at,
-    };
-  } catch (err) {
-    console.error('Get ML account error:', err.message);
-    return null;
-  }
-}
-
 module.exports = {
   hashPassword,
   verifyPassword,
@@ -187,6 +146,4 @@ module.exports = {
   logoutCookie,
   saveUserProfile,
   getUserProfile,
-  saveMlAccount,
-  getMlAccount
 };

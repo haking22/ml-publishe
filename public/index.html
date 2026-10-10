@@ -33,10 +33,6 @@
       <div class="status" id="chrome"><span class="dot"></span>Revisando la sesión…</div>
       <button type="button" class="logout" id="logout">Salir</button>
     </div>
-    <div class="ml-section" style="margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--linea);">
-      <button type="button" id="ml-connect-btn" class="primary" style="width: 100%; max-width: 300px;" onclick="startMLAuth()">🔗 Conectar Mercado Libre</button>
-      <p style="font-size: 12px; color: var(--caoba-suave); margin: 8px 0 0 0;">Autentica con tu cuenta de Mercado Libre para publicar directamente</p>
-    </div>
   </header>
 
   <div class="modes" role="tablist" aria-label="Modo de publicación">
@@ -59,8 +55,8 @@
       <label for="batchSource">Links de propiedades o link de una búsqueda</label>
       <textarea id="batchSource" required placeholder="Un link por línea, o un solo link de búsqueda como plusval.com.do/apartamentos/venta"></textarea>
       <div class="batch-textarea-actions">
-        <button type="button" id="batchPaste" title="Pegar desde portapapeles">📋 Pegar</button>
-        <button type="button" id="batchClear" title="Limpiar texto">🗑️ Limpiar</button>
+        <button type="button" id="batchPaste" title="Pegar desde portapapeles">Pegar</button>
+        <button type="button" id="batchClear" title="Limpiar texto">Limpiar</button>
       </div>
       <p class="hint">Las propiedades que ya publicaste se saltan. Con un link de búsqueda tomo las primeras que aún no estén publicadas.</p>
       <div class="batch-row">
@@ -96,6 +92,9 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 
+// True while a batch is publishing, so leaving the "Varias propiedades" tab can say so.
+let batchActive = false;
+
 async function api(path, body) {
   const res = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'include' } : { credentials: 'include' });
   if (res.status === 401) { location.replace('/login.html'); throw new Error('Sesión vencida'); }
@@ -110,18 +109,11 @@ let session = { open: false, loggedIn: false };
 let renderingChrome = false;
 
 async function renderChrome(error) {
-  if (renderingChrome) {
-    console.log('⚠️ renderChrome() already in progress, skipping');
-    return;
-  }
+  if (renderingChrome) return;
   renderingChrome = true;
   try {
     const box = $('#chrome');
     session = await api('/api/chrome/status').catch(() => session);
-    if (session.hosted) {
-      box.replaceChildren(el('span', { className: 'dot warn' }), el('span', { textContent: 'Versión web: para publicar usa la app en tu computadora' }));
-      return;
-    }
     const [dot, label] = !session.open ? ['', 'Chrome cerrado']
       : session.loggedIn ? ['on', 'Sesión de Mercado Libre activa']
       : ['warn', 'Inicia sesión en Mercado Libre en Chrome'];
@@ -137,7 +129,11 @@ async function renderChrome(error) {
         renderChrome(err.message);
       }
     };
-    box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn);
+    const remote = session.remote
+      ? el('a', { className: 'btn', href: '/remoto/vnc.html?path=remoto/websockify&autoconnect=true&resize=scale', target: '_blank', rel: 'noopener', textContent: 'Ver Chrome del servidor' })
+      : null;
+    // replaceChildren does not skip null the way el() does, so a missing remote link would print "null".
+    box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn, ...(remote ? [remote] : []));
   } finally {
     renderingChrome = false;
   }
@@ -171,7 +167,7 @@ function renderProperty(p, url) {
     el('div', { className: 'body' },
       el('div', { className: 'headline' },
         el('div', {},
-          el('div', { className: 'price', textContent: `${currency}${fmt(p.price) ?? '—'}` }),
+          el('div', { className: 'price', textContent: `${p.price == null ? 'Precio a consultar' : currency + fmt(p.price)}` }),
           el('h2', { className: 'title', textContent: p.title })),
         el('div', { style: 'display: flex; gap: 8px; flex-direction: column; align-items: flex-start;' },
           renderPublish(url),
@@ -222,8 +218,9 @@ function progressBar() {
   };
 }
 
-async function streamPublish(url, onEvent) {
-  const res = await fetch('/api/ml/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+// Reads the NDJSON stream and awaits each event in order, so state updates never interleave.
+async function streamFrom(path, body, onEvent, signal) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
   if (res.status === 401) { location.replace('/login.html'); throw new Error('Sesión vencida'); }
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -238,22 +235,27 @@ async function streamPublish(url, onEvent) {
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split('\n');
     buffer = lines.pop();
-    lines.filter(Boolean).forEach(line => onEvent(JSON.parse(line)));
+    for (const line of lines.filter(Boolean)) await onEvent(JSON.parse(line));
   }
 }
 
+async function publishOne(url, onEvent, signal) {
+  await streamFrom('/api/ml/publish', { url }, onEvent, signal);
+}
+
 function shareProperty(p) {
-  const btn = el('button', { type: 'button', className: 'share-btn', title: 'Compartir propiedad', textContent: '↗' });
+  const btn = el('button', { type: 'button', className: 'share-btn', title: 'Compartir propiedad', textContent: 'Compartir' });
   btn.onclick = async () => {
-    const text = `${p.title}\n${p.location.city}\n${p.price.toLocaleString('es-DO')} ${p.currency === 'USD' ? 'USD' : 'RD$'}`;
+    const price = p.price == null ? 'Precio a consultar' : `${p.price.toLocaleString('es-DO')} ${p.currency === 'USD' ? 'USD' : 'RD$'}`;
+    const text = `${p.title}\n${p.location.city}\n${price}`;
     const data = { title: 'Propiedad', text, url: window.location.href };
 
     if (navigator.share) {
       try { await navigator.share(data); }
-      catch (e) { if (e.name !== 'AbortError') showToast('Error compartiendo'); }
+      catch (e) { if (e.name !== 'AbortError') showToast('No se pudo compartir. Copia el link.'); }
     } else {
       await navigator.clipboard.writeText(`${text}\n${window.location.href}`);
-      showToast('Copiado al portapapeles');
+      showToast('Link copiado.');
     }
   };
   return btn;
@@ -270,10 +272,6 @@ function renderPublish(url) {
   const wrap = el('div', { className: 'action' }, btn);
   btn.onclick = async () => {
     const out = $('#publishResult');
-    if (session.hosted) {
-      out.replaceChildren(message('warn', 'Publicar en Mercado Libre solo funciona desde la app instalada en tu computadora, porque usa tu Google Chrome con tu sesión. Aquí puedes revisar la ficha.'));
-      return;
-    }
     if (!session.loggedIn) await renderChrome();
     if (!session.loggedIn) {
       out.replaceChildren(message('warn', 'Abre Chrome e inicia sesión en Mercado Libre con el botón de arriba a la derecha.'));
@@ -285,7 +283,7 @@ function renderPublish(url) {
     out.replaceChildren(bar.root);
     let result = null;
     try {
-      await streamPublish(url, evt => {
+      await publishOne(url, evt => {
         if (evt.type === 'progress') bar.step(evt);
         else if (evt.type === 'error') throw new Error(evt.error);
         else if (evt.type === 'result') result = evt;
@@ -336,6 +334,7 @@ function selectMode(mode) {
   const isSingle = mode === 'single';
   const isMany = mode === 'many';
   const isInventory = mode === 'inventory';
+  if (batchActive && !isMany) showToast('La publicación sigue en curso. Vuelve a "Varias propiedades" para ver su progreso.');
   $('#tabOne').setAttribute('aria-selected', String(isSingle));
   $('#tabMany').setAttribute('aria-selected', String(isMany));
   $('#tabInventory').setAttribute('aria-selected', String(isInventory));
@@ -350,27 +349,143 @@ $('#tabOne').onclick = () => selectMode('single');
 $('#tabMany').onclick = () => selectMode('many');
 $('#tabInventory').onclick = () => selectMode('inventory');
 
-async function loadInventory() {
-  const content = $('#inventoryContent');
-  content.innerHTML = '<p style="color: var(--caoba-suave);">Cargando inventario…</p>';
+let validating = false;
+
+async function validateInventory() {
+  const out = $('#inventoryContent');
+  const btn = $('#validateBtn');
+  if (validating) return;
+  validating = true;
+  // The button stays enabled so keyboard focus is kept; a flag blocks a second run.
+  const status = el('p', { className: 'muted', textContent: 'Revisando en Plusval…', role: 'status' });
+  status.setAttribute('aria-live', 'polite');
+  const meter = el('progress', { max: 1, value: 0 });
+  meter.setAttribute('aria-label', 'Avance de la validación');
+  const list = el('ul', { className: 'items' });
+  const alerts = el('div');
+  out.prepend(status, meter, alerts, list);
+  let unavailable = [];
   try {
-    const res = await fetch('/api/inventory');
-    if (!res.ok) throw new Error('No se pudo cargar');
-    const data = await res.json();
+    await streamFrom('/api/inventory/validate', {}, evt => {
+      if (evt.type === 'start') {
+        status.textContent = `Revisando ${evt.total} propiedades…`;
+        meter.max = Math.max(1, evt.total);
+        meter.value = 0;
+      }
+      if (evt.type === 'item') {
+        const state = evt.available === true ? 'Disponible' : evt.available === false ? 'No disponible' : 'Sin comprobar';
+        const kind = evt.available === true ? 'ok' : evt.available === false ? 'err' : '';
+        if (evt.available === false) unavailable.push(evt);
+        list.append(el('li', {}, el('strong', { textContent: evt.title || `Propiedad ${evt.id}` }),
+          el('span', { className: `state ${kind}`, textContent: state }),
+          evt.available === false ? el('span', { className: 'muted', textContent: evt.reason }) : null));
+        status.textContent = `Revisadas ${evt.index + 1}`;
+        meter.value = evt.index + 1;
+      }
+      if (evt.type === 'done') {
+        status.textContent = `Listo: ${evt.total} revisadas, ${evt.unavailable} no disponibles, ${evt.unknown} sin comprobar`;
+      }
+    });
+    if (unavailable.length) {
+      alerts.replaceChildren(el('div', { className: 'error-summary' },
+        el('h3', { textContent: `Alerta: ${unavailable.length} ${unavailable.length === 1 ? 'propiedad ya no está' : 'propiedades ya no están'} en Plusval` }),
+        el('ul', {}, ...unavailable.map(u => el('li', { textContent: `${u.title || u.id}: ${u.reason}` }))),
+        el('p', { textContent: 'Cada una tiene su botón para pausarla en Mercado Libre en la lista de abajo.' })));
+    }
+    await loadInventory([status, meter, alerts]);
+  } catch (err) {
+    status.textContent = `No se pudo validar: ${err.message}`;
+    status.className = 'err-text';
+  } finally {
+    validating = false;
+  }
+}
+
+// Pausing or deleting changes a live Mercado Libre listing, so each click asks first and the server re-checks Plusval.
+async function listingAction(btn, path, item, question) {
+  if (!confirm(question)) return;
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = 'Trabajando en Mercado Libre…';
+  try {
+    const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ propertyId: item.id }) });
+    if (res.status === 401) { location.replace('/login.html'); return; }
+    const data = await res.json().catch(() => ({}));
+    showToast(data.error || data.message || `Error HTTP ${res.status}`);
+    await loadInventory();
+  } catch (err) {
+    showToast(err.message);
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+const dash = () => el('span', { className: 'muted', textContent: '—' });
+const shortDate = value => new Date(value).toLocaleDateString('es-DO');
+
+// Each action is its own cell, so the user always knows which column does what.
+function pauseCell(item) {
+  if (item.plusvalStatus !== 'unavailable' || item.pausedAt) return dash();
+  return el('button', { type: 'button', className: 'action-btn', textContent: 'Pausar',
+    onclick: e => listingAction(e.currentTarget, '/api/listings/pause', item, `¿Pausar "${item.title}" en Mercado Libre?\n\nYa no aparece disponible en Plusval. Podrás reactivarla después desde Mercado Libre.`) });
+}
+
+function deleteCell(item) {
+  if (item.plusvalStatus !== 'unavailable' || !item.pausedAt) return dash();
+  return el('button', { type: 'button', className: 'action-btn danger', textContent: 'Eliminar',
+    onclick: e => listingAction(e.currentTarget, '/api/listings/delete', item, `¿Eliminar "${item.title}" de Mercado Libre?\n\nEsta acción no se puede deshacer.`) });
+}
+
+// One row per published property. Plusval status is only known after a validation run.
+function inventoryTable(items) {
+  const heads = ['Propiedad', 'Publicada', 'Plusval', 'Última validación', 'En Mercado Libre', 'Enlace', 'Pausar', 'Eliminar'];
+  const head = el('thead', {}, el('tr', {}, ...heads.map(text => el('th', { scope: 'col', textContent: text }))));
+  const body = el('tbody', {}, ...items.map(item => {
+    const plusval = item.plusvalStatus === 'unavailable'
+      ? el('span', { className: 'state err', textContent: 'No disponible' })
+      : item.lastValidatedAt ? el('span', { className: 'state ok', textContent: 'Disponible' }) : el('span', { className: 'muted', textContent: 'Sin validar' });
+    const mlState = item.pausedAt ? el('span', { className: 'state', textContent: 'Pausada' }) : dash();
+    const link = /^https:\/\//.test(item.mlUrl || '')
+      ? el('a', { href: item.mlUrl, target: '_blank', rel: 'noopener', textContent: 'Ver' })
+      : dash();
+    return el('tr', {},
+      el('th', { scope: 'row', textContent: item.title }),
+      el('td', { textContent: shortDate(item.publishedAt) }),
+      el('td', {}, plusval),
+      el('td', { textContent: item.lastValidatedAt ? shortDate(item.lastValidatedAt) : '—' }),
+      el('td', {}, mlState),
+      el('td', {}, link),
+      el('td', {}, pauseCell(item)),
+      el('td', {}, deleteCell(item)));
+  }));
+  return el('div', { className: 'table-wrap' },
+    el('table', { className: 'inv-table' },
+      el('caption', { textContent: 'Propiedades publicadas en Mercado Libre' }),
+      head, body));
+}
+
+async function loadInventory(extra = []) {
+  const content = $('#inventoryContent');
+  content.replaceChildren(el('p', { className: 'muted', textContent: 'Cargando inventario…' }));
+  try {
+    const data = await api('/api/inventory');
     if (data.items.length === 0) {
-      content.innerHTML = '<p style="color: var(--caoba-suave); margin-top: 16px;">Aún no has publicado ninguna propiedad.</p>';
+      content.replaceChildren(el('p', { className: 'muted', textContent: 'Aún no has publicado ninguna propiedad. Pega un link en Una propiedad para empezar.' }));
       return;
     }
-    const html = `<div style="margin-top: 16px;"><p style="color: var(--caoba-suave); margin-bottom: 12px;">Publicadas: <strong>${data.count}</strong></p><ul class="items">
-      ${data.items.map(item => `<li>
-        <strong>${item.title}</strong>
-        <span class="state ok">${new Date(item.publishedAt).toLocaleDateString('es-DO')}</span>
-        ${item.mlUrl ? `<a href="${item.mlUrl}" target="_blank" rel="noopener" class="state ok">Ver en Mercado Libre</a>` : ''}
-      </li>`).join('')}
-    </ul></div>`;
-    content.innerHTML = html;
+    const validate = el('button', { type: 'button', id: 'validateBtn', className: 'primary validate-btn', textContent: 'Validar propiedades', onclick: validateInventory });
+    const list = inventoryTable(data.items);
+    content.replaceChildren(
+      el('div', { className: 'validate-block' },
+        el('h2', { textContent: 'Validación de propiedades' }),
+        el('p', { className: 'muted validate-hint', textContent: 'Comprueba en Plusval si cada propiedad publicada sigue disponible. Las que ya no están aparecen en una alerta.' }),
+        validate),
+      ...extra,
+      el('div', { className: 'inventory-block' },
+        el('p', { className: 'muted', textContent: 'Publicadas: ' }, el('strong', { textContent: String(data.count) })),
+        list));
   } catch (err) {
-    content.innerHTML = `<p style="color: var(--error); margin-top: 16px;">Error: ${err.message}</p>`;
+    content.replaceChildren(el('p', { className: 'err-text', textContent: `Error: ${err.message}` }));
   }
 }
 
@@ -393,7 +508,7 @@ $('#batchPaste').addEventListener('click', async e => {
 
 $('#batchClear').addEventListener('click', e => {
   e.preventDefault();
-  if (confirm('¿Limpiar todos los links?')) {
+  if (confirm('¿Borrar los links de la lista? Esta acción no se puede deshacer.')) {
     $('#batchSource').value = '';
     $('#batchSource').focus();
   }
@@ -403,51 +518,19 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 
-async function streamFrom(path, body, onEvent, signal) {
-  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
-  if (res.status === 401) { location.replace('/login.html'); throw new Error('Sesión vencida'); }
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || `Error HTTP ${res.status}`);
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop();
-    lines.filter(Boolean).forEach(line => onEvent(JSON.parse(line)));
-  }
-}
-
 $('#batchForm').addEventListener('submit', async e => {
   e.preventDefault();
   const out = $('#batchResult');
   const btn = $('#batchBtn');
   const count = Math.max(1, Math.min(50, Number($('#batchCount').value) || 1));
-    if (session.hosted) {
-      out.replaceChildren(message('warn', 'Publicar en Mercado Libre solo funciona desde la app instalada en tu computadora, porque usa tu Google Chrome con tu sesión. Aquí puedes revisar la ficha.'));
-      return;
-    }
   if (!session.loggedIn) await renderChrome();
   if (!session.loggedIn) {
     out.replaceChildren(message('warn', 'Abre Chrome e inicia sesión en Mercado Libre con el botón de arriba a la derecha.'));
     return;
   }
 
+  // One listing at a time. Stop cancels the stream; the server then stops before the next listing.
   const controller = new AbortController();
-  let paused = false;
-  const pause = el('button', { type: 'button', style: 'flex: 1; background: var(--mar); color: white; border: 2px solid var(--mar); border-radius: 10px; padding: 12px 16px; font-weight: 700; font-size: 16px; cursor: pointer; min-height: 52px;', textContent: '⏸ Pausar publicación' });
-  const stop = el('button', { type: 'button', style: 'background: #f5f5f5; color: var(--caoba); border: 1.5px solid var(--linea); border-radius: 10px; padding: 12px 16px; font-weight: 600; cursor: pointer; min-height: 52px;', textContent: '⏹ Detener' });
-  pause.onclick = () => {
-    paused = !paused;
-    pause.textContent = paused ? '▶ Reanudar publicación' : '⏸ Pausar publicación';
-    pause.style.backgroundColor = paused ? 'var(--caoba-suave)' : 'var(--mar)';
-  };
-  stop.onclick = () => { controller.abort(); stop.disabled = true; stop.textContent = 'Deteniendo…'; };
   const fill = el('div', { className: 'progress-fill' });
   const label = el('span', { textContent: 'Buscando propiedades…' });
   const pct = el('span', { textContent: '0%' });
@@ -455,9 +538,13 @@ $('#batchForm').addEventListener('submit', async e => {
   const list = el('ul', { className: 'items' });
   const notes = el('div');
   const bar = el('div', { className: 'progress' }, el('div', { className: 'progress-head' }, label, pct), track);
-  const controls = el('div', { style: 'display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap;' }, pause, stop);
-  out.replaceChildren(bar, el('p', { className: 'note', textContent: 'Se publican una por una, con una pausa entre cada una. No cierres Chrome ni esta página.' }), controls, notes, list);
+  const stop = el('button', { type: 'button', className: 'stop-btn', textContent: 'Detener' });
+  stop.onclick = () => { controller.abort(); stop.disabled = true; stop.textContent = 'Deteniendo…'; };
+  out.replaceChildren(bar,
+    el('p', { className: 'note', textContent: 'Se publican una por una. No cierres Chrome ni esta página.' }),
+    el('div', { className: 'batch-controls' }, stop), notes, list);
   btn.disabled = true;
+  batchActive = true;
 
   let total = 0, finished = 0, stepFrac = 0;
   const rows = [];
@@ -469,50 +556,91 @@ $('#batchForm').addEventListener('submit', async e => {
     track.setAttribute('aria-valuenow', String(Math.round(v)));
   };
   const setState = (i, text, kind = '') => { rows[i].state.textContent = text; rows[i].state.className = `state ${kind}`; };
+
   const showAlert = (message, choice) => new Promise(resolve => {
-    const overlay = el('div', { style: 'position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 10000;' });
+    const previous = document.activeElement;
+    const overlay = el('div', { className: 'overlay' });
     const input = choice?.options?.length ? el('input', {
       type: 'text',
       placeholder: `Confirma: ya escribiste "${choice.wanted.toLowerCase()}" en Chrome`,
-      style: 'width: 100%; min-height: 48px; padding: 10px 12px; margin: 12px 0 16px; font: inherit; color: var(--caoba); background: var(--coralina); border: 1.5px solid var(--linea); border-radius: 10px;'
+      className: 'overlay-input'
     }) : null;
-    const modal = el('div', { style: 'background: var(--papel); border-radius: 14px; padding: 32px; max-width: 500px; width: 90%; box-shadow: 0 10px 40px rgba(0,0,0,0.2);' },
-      el('h2', { style: 'margin: 0 0 16px; color: var(--error); font-size: 20px; font-weight: 700;', textContent: '⚠️ La aplicación se detuvo' }),
-      el('p', { style: 'margin: 0 0 16px; color: var(--caoba); white-space: pre-wrap;', textContent: message }),
+    const title = el('h2', { id: 'alertTitle', textContent: 'La publicación se detuvo' });
+    const ok = el('button', { type: 'button', className: 'primary overlay-btn', textContent: 'Continuar', onclick: () => close() });
+    const modal = el('div', { className: 'overlay-card' },
+      title,
+      el('p', { className: 'overlay-text', textContent: message }),
       ...(choice?.options?.length ? [
-        el('p', { style: 'margin: 16px 0; font-weight: 600; color: var(--caoba-suave);', textContent: `${choice.field}: ${choice.wanted}` }),
-        el('p', { style: 'margin: 8px 0 12px; color: var(--caoba-suave);', textContent: 'Opciones de Mercado Libre:' }),
-        el('ul', { style: 'margin: 8px 0 16px; padding-left: 20px;' }, ...choice.options.map(o => el('li', { textContent: o, style: 'margin: 6px 0; color: var(--caoba);' }))),
+        el('p', { className: 'overlay-text', textContent: `${choice.field}: ${choice.wanted}` }),
+        el('p', { className: 'overlay-text', textContent: 'Opciones de Mercado Libre:' }),
+        el('ul', { className: 'overlay-list' }, ...choice.options.map(o => el('li', { textContent: o }))),
         input
       ] : []),
-      el('button', {
-        type: 'button',
-        className: 'primary',
-        style: 'width: 100%; min-height: 52px; font-size: 16px; font-weight: 600;',
-        textContent: '✓ Continuar',
-        onclick: () => { overlay.remove(); resolve(input?.value || ''); }
-      })
+      ok
     );
+    modal.setAttribute('role', 'alertdialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'alertTitle');
     overlay.append(modal);
+
+    // The page behind the alert stops taking focus and clicks until the user answers.
+    const onKey = e => { if (e.key === 'Escape') close(); };
+    const close = () => {
+      document.removeEventListener('keydown', onKey);
+      overlay.remove();
+      $('main').inert = false;
+      previous?.focus?.();
+      resolve();
+    };
+    $('main').inert = true;
+    document.addEventListener('keydown', onKey);
     document.body.append(overlay);
+    ok.focus();
   });
-  const waitUntilResumed = () => new Promise(resolve => {
-    if (!paused) { resolve(); return; }
-    const checkResume = setInterval(() => {
-      if (!paused) { clearInterval(checkResume); resolve(); }
-    }, 200);
-  });
+
+  // Retries one listing on its own, with its own signal, after the user dismissed the alert.
+  const retryItem = async (index, id) => {
+    setState(index, 'Reintentando…');
+    let ok = false, msg = '';
+    try {
+      await publishOne(`https://plusval.com.do/propiedad/${id}`, async ev => {
+        if (ev.type === 'progress') setState(index, `${ev.stage}…`);
+        else if (ev.type === 'result') {
+          if (ev.published) {
+            ok = true;
+            rows[index].state.replaceChildren(ev.url ? el('a', { href: ev.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
+            rows[index].state.className = 'state ok';
+          } else msg = ev.message || 'No se publicó';
+        } else if (ev.type === 'error') msg = ev.error;
+      }, new AbortController().signal);
+    } catch (err) {
+      msg = err.message;
+    }
+    if (!ok) {
+      setState(index, 'Error (reintento falló)', 'err');
+      errors.push({ name: rows[index].name.textContent, message: msg });
+    }
+    return ok;
+  };
+
+  const onFailure = async evt => {
+    const name = rows[evt.index].name.textContent;
+    setState(evt.index, 'Error', 'err');
+    label.textContent = `Detenida en: ${name}`;
+    await showAlert(`${name}: ${evt.message}`, evt.choice);
+    await retryItem(evt.index, evt.id);
+    label.textContent = 'Lote detenido. Pega de nuevo las pendientes para seguir.';
+  };
 
   try {
     await streamFrom('/api/ml/batch', { source: $('#batchSource').value, count }, async evt => {
-      await waitUntilResumed();
       if (evt.type === 'plan') {
         total = evt.ids.length;
         evt.ids.forEach((id, i) => {
           const name = el('span', { textContent: `Propiedad ${id}` });
           const state = el('span', { className: 'state', textContent: 'En espera' });
           const li = el('li', {}, name, state);
-          rows[i] = { li, name, state };
+          rows[i] = { li, name, state, id };
           list.append(li);
         });
         const extra = [];
@@ -538,121 +666,42 @@ $('#batchForm').addEventListener('submit', async e => {
           row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
           row.state.className = 'state ok';
         } else {
-          const isMissingData = evt.message && /falta|vacío|required|completa|requiere|no se pudo confirmar/i.test(evt.message);
-          if (isMissingData) {
-            setState(evt.index, '⏸ Pausado', 'warn');
-            controller.pause?.();
-            paused = true;
-            label.textContent = `⏸ Pausado: ${rows[evt.index].name.textContent}`;
-            const prop = rows[evt.index].name.textContent;
-            const failedIdx = evt.index;
-            const failedId = evt.id;
-            const errorMsg = evt.message;
-            showAlert(`${prop}: ${evt.message}`, evt.choice).then(async (userResponse) => {
-              setState(failedIdx, 'Reintentando…');
-              let retrySuccess = false;
-              try {
-                await streamFrom('/api/ml/publish', { url: `https://plusval.com.do/propiedad/${failedId}` }, async retryEvt => {
-                  if (retryEvt.type === 'progress') {
-                    setState(failedIdx, `${retryEvt.stage}…`);
-                  } else if (retryEvt.type === 'result') {
-                    if (retryEvt.published) {
-                      rows[failedIdx].state.replaceChildren(retryEvt.url ? el('a', { href: retryEvt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
-                      rows[failedIdx].state.className = 'state ok';
-                      finished++;
-                      retrySuccess = true;
-                    } else {
-                      setState(failedIdx, '❌ Error (reintento falló)', 'err');
-                      errors.push({ name: prop, message: errorMsg });
-                    }
-                  } else if (retryEvt.type === 'error') {
-                    setState(failedIdx, '❌ Error (reintento falló)', 'err');
-                    errors.push({ name: prop, message: errorMsg });
-                  }
-                }, controller.signal);
-              } catch (err) {
-                setState(failedIdx, '❌ Error (reintento falló)', 'err');
-                errors.push({ name: prop, message: errorMsg });
-              }
-              if (!retrySuccess) finished++;
-              paused = false;
-              label.textContent = `Publicando ${total} ${total === 1 ? 'propiedad' : 'propiedades'}`;
-              if (resumeCallback) resumeCallback();
-            });
-          } else {
-            setState(evt.index, '❌ Error', 'err');
-            controller.pause?.();
-            paused = true;
-            label.textContent = `⏸ Error: ${rows[evt.index].name.textContent}`;
-            const failedIdx = evt.index;
-            const failedId = evt.id;
-            showAlert(`${rows[evt.index].name.textContent}:\n\n${evt.message}`, null).then(async () => {
-              setState(failedIdx, 'Reintentando…');
-              let retrySuccess = false;
-              const errorMsg = evt.message;
-              const propName = rows[failedIdx].name.textContent;
-              try {
-                await streamFrom('/api/ml/publish', { url: `https://plusval.com.do/propiedad/${failedId}` }, async retryEvt => {
-                  if (retryEvt.type === 'progress') {
-                    setState(failedIdx, `${retryEvt.stage}…`);
-                  } else if (retryEvt.type === 'result') {
-                    if (retryEvt.published) {
-                      rows[failedIdx].state.replaceChildren(retryEvt.url ? el('a', { href: retryEvt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
-                      rows[failedIdx].state.className = 'state ok';
-                      finished++;
-                      retrySuccess = true;
-                    } else {
-                      setState(failedIdx, '❌ Error (reintento falló)', 'err');
-                      errors.push({ name: propName, message: errorMsg });
-                    }
-                  } else if (retryEvt.type === 'error') {
-                    setState(failedIdx, '❌ Error (reintento falló)', 'err');
-                    errors.push({ name: propName, message: errorMsg });
-                  }
-                }, controller.signal);
-              } catch (err) {
-                setState(failedIdx, '❌ Error (reintento falló)', 'err');
-                errors.push({ name: propName, message: errorMsg });
-              }
-              if (!retrySuccess) finished++;
-              paused = false;
-              label.textContent = `Publicando ${total} ${total === 1 ? 'propiedad' : 'propiedades'}`;
-              if (resumeCallback) resumeCallback();
-            });
-          }
+          controller.abort();
+          onFailure(evt);
         }
         draw();
       } else if (evt.type === 'batch-done') {
-        bar.classList.add(!evt.published ? 'err' : 'ok');
+        bar.classList.add(evt.failed === 0 ? 'ok' : 'err');
         label.textContent = `${evt.published} ${evt.published === 1 ? 'publicada' : 'publicadas'}, ${evt.failed} con error${evt.cancelled ? '. Tanda detenida' : ''}`;
-        rows.forEach((r, i) => { if (r.state.textContent === 'En espera') setState(i, '⏹ No se publicó'); });
-        if (errors.length) {
-          const errorSummary = el('div', { style: 'margin-top: 24px; padding: 16px; background: var(--error-fondo); border-radius: 10px; border-left: 4px solid var(--error);' },
-            el('h3', { style: 'margin: 0 0 12px; color: var(--error); font-size: 16px;', textContent: `❌ ${errors.length} ${errors.length === 1 ? 'propiedad' : 'propiedades'} no publicada${errors.length === 1 ? '' : 's'}:` }),
-            el('ul', { style: 'margin: 0; padding-left: 20px; color: var(--caoba);' }, ...errors.map(e => el('li', { style: 'margin: 6px 0; font-size: 14px;', textContent: `${e.name}: ${e.message}` })))
-          );
-          notes.append(errorSummary);
-        }
+        rows.forEach((r, i) => { if (r.state.textContent === 'En espera') setState(i, 'No se publicó'); });
       }
     }, controller.signal);
   } catch (err) {
     if (err.name === 'AbortError') {
+      const pending = rows.filter(r => r.state.textContent === 'En espera').map(r => r.id);
       label.textContent = 'Detenida. La propiedad en curso puede haberse publicado; revisa Mercado Libre.';
       bar.classList.add('err');
+      if (pending.length) notes.append(message('warn', `Sin procesar (${pending.length}): ${pending.join(', ')}. Pégalas de nuevo para seguir.`));
     } else {
+      bar.classList.add('err');
+      label.textContent = 'El lote no se inició';
       out.prepend(message('err', err.message));
     }
   } finally {
     stop.remove();
     btn.disabled = false;
+    batchActive = false;
+    if (errors.length) {
+      notes.append(el('div', { className: 'error-summary' },
+        el('h3', { textContent: `${errors.length} ${errors.length === 1 ? 'propiedad' : 'propiedades'} con error:` }),
+        el('ul', {}, ...errors.map(e => el('li', { textContent: `${e.name}: ${e.message}` })))));
+    }
   }
 });
 
 async function requireAcceptance() {
   const legal = await api('/api/legal');
-  let stored = null;
-  try { stored = localStorage.getItem('legalAccepted'); } catch {}
-  if (legal.accepted || (legal.hosted && stored === legal.version)) return;
+  if (legal.accepted) return;
   const check = el('input', { type: 'checkbox', id: 'acceptLegal' });
   const accept = el('button', { className: 'primary', type: 'button', textContent: 'Aceptar y continuar', disabled: true });
   const error = el('div');
@@ -674,7 +723,6 @@ async function requireAcceptance() {
       accept.disabled = true;
       try {
         await api('/api/legal/accept', { version: legal.version, accepted: true });
-        try { localStorage.setItem('legalAccepted', legal.version); } catch {}
         gate.remove();
         $('main').inert = false;
         $('#url').focus();
@@ -701,7 +749,7 @@ async function renderSessionInfo() {
 }
 
 $('#logout').onclick = async () => {
-  if (!confirm('Se cerrará tu sesión y se limpiará la sesión de Mercado Libre.\n\nRecuerda ingresar a Mercado Libre con tu cuenta cuando vuelvas.')) return;
+  if (!confirm('Cerrar sesión. También se cerrará tu sesión de Mercado Libre en Chrome.\n\nRecuerda ingresar a Mercado Libre con tu cuenta cuando vuelvas.')) return;
   await fetch('/api/logout', { method: 'POST' }).catch(() => {});
   location.replace('/login.html?logout=true');
 };
@@ -711,6 +759,5 @@ requireAcceptance().then(() => {
   renderSessionInfo();
 });
 </script>
-<script src="/ml-oauth.js"></script>
 </body>
 </html>

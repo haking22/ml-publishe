@@ -9,6 +9,7 @@ const CURRENCIES = { 'US$': 'USD', 'RD$': 'DOP' };
 
 // Accepts both public (plusval.com.do/propiedad/slug-46295) and CRM (crmv3.plusval.com.do/propiedades/46295) links.
 function extractPropertyId(url) {
+  if (String(url).length > 2048) throw new Error('El link es demasiado largo');
   let parsed;
   try {
     parsed = new URL(url);
@@ -18,8 +19,8 @@ function extractPropertyId(url) {
   if (!/(^|\.)plusval\.com\.do$/.test(parsed.hostname)) {
     throw new Error('Solo se admiten links de plusval.com.do');
   }
-  const match = parsed.pathname.match(/\/propiedad(?:es)?\/(?:.*-)?(\d+)\/?$/);
-  if (!match) throw new Error('No se encontró el ID de la propiedad en el link');
+  const match = parsed.pathname.match(/\/propiedad(?:es)?\/(?:[^/]*-)?(\d+)\/?$/);
+  if (!match) throw new Error('Este link no parece una ficha de Plusval. Pega el link de la propiedad.');
   return match[1];
 }
 
@@ -33,13 +34,35 @@ function toNumber(text) {
   return match ? Number(match[0]) : null;
 }
 
+// Descriptions go to Mercado Libre as plain text: no markup, no emoji, no decorative symbols.
+function toPlainText(text) {
+  return String(text)
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[\p{Extended_Pictographic}\u200d\ufe0f\u20e3]/gu, '')
+    .replace(/[\u2190-\u21ff\u2700-\u27bf\u2b00-\u2bff]/g, '')
+    // Plusval stores its emoji as literal question marks; keep real Spanish questions (with ¿).
+    .split('\n').map(line => (line.includes('¿') ? line.replace(/\?{2,}/g, '?') : line.replace(/\?+/g, ''))).join('\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ ?\n ?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function cleanDescription($, el) {
-  return $(el)
+  const fromBlocks = toPlainText($(el)
     .find('p, li')
-    .map((_, node) => $(node).text().replace(/ /g, ' ').trim())
+    .map((_, node) => $(node).text().replace(/\u00a0/g, ' ').trim())
     .get()
     .filter(Boolean)
-    .join('\n');
+    .join('\n'));
+  // Some listings put the text in headings and divs instead of paragraphs.
+  return fromBlocks || toPlainText($(el).text().replace(/\u00a0/g, ' '));
+}
+
+// Amenities listed under "Características" on the Plusval page, as plain text.
+function readAmenities($) {
+  const items = $('ul.feature-list li').map((_, li) => toPlainText($(li).text())).get().filter(Boolean);
+  return [...new Set(items)];
 }
 
 async function scrapeProperty(url) {
@@ -47,7 +70,7 @@ async function scrapeProperty(url) {
   const publicUrl = `https://plusval.com.do/propiedad/${id}`;
 
   const res = await fetch(publicUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'follow' });
-  if (!res.ok) throw new Error(`Plusval respondió ${res.status} para la propiedad ${id}`);
+  if (!res.ok) throw new Error(`No encontramos la propiedad ${id} en Plusval. Revisa el link.`);
   const html = await res.text();
   const $ = cheerio.load(html);
 
@@ -70,6 +93,8 @@ async function scrapeProperty(url) {
     .filter(src => src && src.startsWith('http'));
 
   const coinTag = readJsVar(html, 'propertyCoinTag');
+  const amenities = readAmenities($);
+  const baseDescription = cleanDescription($, $('.property-description').first());
 
   return {
     id,
@@ -79,7 +104,8 @@ async function scrapeProperty(url) {
     currency: CURRENCIES[coinTag] || coinTag,
     operation: OPERATIONS[readJsVar(html, 'propertyAction')] || null,
     propertyType: PROPERTY_TYPES[readJsVar(html, 'propertyType')] || null,
-    description: cleanDescription($, $('.property-description').first()),
+    description: [baseDescription, amenities.length ? `Características: ${amenities.join(', ')}.` : ''].filter(Boolean).join('\n\n'),
+    amenities,
     images: [...new Set(images)],
     bedrooms: featureValue('hab'),
     bathrooms: featureValue('baño'),
@@ -122,4 +148,4 @@ async function listPropertyIds(searchUrl, needed, exclude = new Set()) {
   return found;
 }
 
-module.exports = { scrapeProperty, extractPropertyId, listPropertyIds };
+module.exports = { scrapeProperty, extractPropertyId, listPropertyIds, toPlainText };

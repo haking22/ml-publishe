@@ -3,15 +3,15 @@ require('dotenv').config({ quiet: true, path: require('node:path').join(__dirnam
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const express = require('express');
+const httpProxy = require('http-proxy');
 const chrome = require('../browser/chrome');
 const { publishProperty } = require('../browser/publisher');
 const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./services/scraper');
+const { checkAvailability } = require('./services/availability');
+const { pauseListing, deleteListing, mlCodeFromUrl } = require('../browser/listings');
 const registry = require('./registry');
 
 const auth = require('./auth');
-const ml = require('./services/mercado-libre');
-const { processJobs } = require('./services/job-processor');
-const { syncInventory } = require('./services/sync');
 
 const { corsMiddleware } = require('./cors');
 
@@ -20,10 +20,17 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(corsMiddleware());
 app.use(express.json({ limit: '1mb' }));
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
-const PUBLIC_PATHS = ['/login.html', '/api/login', '/api/logout', '/healthz'];
+const PUBLIC_PATHS = ['/login.html', '/api/login', '/api/register', '/api/logout', '/healthz'];
 app.use((req, res, next) => {
   if (PUBLIC_PATHS.includes(req.path) || req.path.startsWith('/legal/') || auth.currentUser(req)) return next();
   if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Inicia sesión para continuar' });
@@ -37,16 +44,32 @@ app.post('/api/login', async (req, res) => {
   res.json({ ok: true });
 });
 
+// Anyone can create an account. Each account has its own Chrome profile and Mercado Libre login.
+app.post('/api/register', async (req, res) => {
+  const user = String(req.body?.user || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!/^[a-z0-9_.-]{3,30}$/.test(user)) return res.status(400).json({ error: 'Usuario: de 3 a 30 caracteres, solo letras, números, _ . -' });
+  if (password.length < 10) return res.status(400).json({ error: 'La contraseña debe tener al menos 10 caracteres' });
+
+  const created = await auth.createUser(user, password);
+  if (!created.ok) return res.status(409).json({ error: created.error });
+
+  const result = await auth.login(req, user, password);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  res.setHeader('Set-Cookie', result.cookie);
+  res.json({ ok: true });
+});
+
 app.post('/api/logout', async (req, res) => {
   res.setHeader('Set-Cookie', auth.logoutCookie(req));
-  // Limpiar sesión de Mercado Libre en Chrome para forzar nuevo login
-  chrome.clearMercadoLibreCookies().catch(() => {});
+  // Only a signed-in user may clear the shared Mercado Libre session; anonymous calls must not.
+  if (auth.currentUser(req)) chrome.clearMercadoLibreCookies(chrome.portFor(auth.currentUser(req))).catch(() => {});
   res.json({ ok: true });
 });
 
 app.get('/api/session', async (req, res) => {
   const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  if (!user) return res.status(401).json({ error: 'Tu sesión venció. Entra de nuevo.' });
   const profile = await auth.getUserProfile(user);
   res.json({
     user: profile?.username || String(user),
@@ -58,128 +81,21 @@ app.get('/api/session', async (req, res) => {
 
 app.get('/api/profile', async (req, res) => {
   const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  if (!user) return res.status(401).json({ error: 'Tu sesión venció. Entra de nuevo.' });
   const profile = await auth.getUserProfile(user);
   res.json({ phone: profile?.phone || '', whatsapp: profile?.whatsapp || '' });
 });
 
 app.post('/api/profile', async (req, res) => {
   const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  if (!user) return res.status(401).json({ error: 'Tu sesión venció. Entra de nuevo.' });
   const phone = String(req.body?.phone || '').trim();
   const whatsapp = String(req.body?.whatsapp || '').trim();
   if (await auth.saveUserProfile(user, phone, whatsapp)) {
     res.json({ ok: true });
   } else {
-    res.status(500).json({ error: 'Error guardando perfil' });
+    res.status(500).json({ error: 'No pudimos guardar tu perfil. Intenta de nuevo.' });
   }
-});
-
-// Mercado Libre OAuth endpoints
-const PUBLIC_ML_PATHS = ['/api/auth/start', '/api/auth/callback'];
-const mlAuthRouter = (req, res, next) => {
-  if (PUBLIC_ML_PATHS.includes(req.path)) return next();
-  const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
-  next();
-};
-
-app.get('/api/auth/start', (req, res) => {
-  const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
-  if (!process.env.ML_CLIENT_ID) {
-    return res.status(500).json({ error: 'ML_CLIENT_ID no configurado' });
-  }
-  const params = new URLSearchParams({
-    client_id: process.env.ML_CLIENT_ID,
-    response_type: 'code',
-    redirect_uri: process.env.ML_REDIRECT_URI,
-    state: auth.createToken(user),
-  });
-  const authUrl = `https://auth.mercadolibre.com.do/authorization?${params}`;
-  res.json({ authUrl });
-});
-
-app.get('/api/auth/callback', async (req, res) => {
-  const { code, error, state } = req.query;
-  // state is a signed session token, so a callback cannot be forged for another user.
-  const userId = auth.readToken(state);
-  const sessionUser = auth.currentUser(req);
-
-  if (error) {
-    return res.redirect(`/?error=ml_${error}`);
-  }
-  if (!code || !userId || (sessionUser && sessionUser !== userId)) {
-    return res.redirect('/?error=invalid_callback');
-  }
-
-  try {
-    const tokenResponse = await ml.exchangeCodeForToken(code);
-    const userInfo = await ml.getUserInfo(tokenResponse.access_token);
-
-    await auth.saveMlAccount(
-      userId,
-      userInfo.id,
-      tokenResponse.access_token,
-      tokenResponse.refresh_token || '',
-      tokenResponse.expires_in
-    );
-
-    res.redirect('/?ml_connected=true');
-  } catch (err) {
-    console.error('OAuth callback error:', err.message);
-    res.redirect('/?error=ml_auth_failed');
-  }
-});
-
-app.get('/api/ml/status', async (req, res) => {
-  const userId = auth.currentUser(req);
-  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
-
-  const mlAccount = await auth.getMlAccount(userId);
-  res.json({
-    connected: !!mlAccount,
-    userId: mlAccount?.mlUserId || null,
-  });
-});
-
-app.post('/api/ml/publish', async (req, res) => {
-  const userId = auth.currentUser(req);
-  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
-
-  const mlAccount = await auth.getMlAccount(userId);
-  if (!mlAccount) {
-    return res.status(401).json({ error: 'No conectado a Mercado Libre' });
-  }
-
-  const { propertyUrl } = req.body;
-  if (!propertyUrl) {
-    return res.status(400).json({ error: 'Falta propertyUrl' });
-  }
-
-  try {
-    const job = await registry.createPublishingJob(userId, propertyUrl);
-    res.json({ ok: job.ok, jobId: job.jobId, error: job.error });
-  } catch (err) {
-    console.error('Job creation error:', err.message);
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.get('/api/ml/jobs', async (req, res) => {
-  const userId = auth.currentUser(req);
-  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
-  res.json({ jobs: await registry.listUserJobs(userId) });
-});
-
-app.get('/api/ml/jobs/:id', async (req, res) => {
-  const userId = auth.currentUser(req);
-  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'id inválido' });
-  const job = await registry.getUserJob(userId, id);
-  if (!job) return res.status(404).json({ error: 'Trabajo no encontrado' });
-  res.json({ job });
 });
 
 app.use(express.static(path.join(__dirname, '..', '..', 'public')));
@@ -216,7 +132,7 @@ app.post('/api/legal/accept', async (req, res) => {
   res.json({ accepted: true, acceptedAt: record.acceptedAt });
 });
 
-app.use(['/api/preview', '/api/chrome/open', '/api/ml'], async (req, res, next) => {
+app.use(['/api/preview', '/api/chrome/open', '/api/ml', '/api/listings'], async (req, res, next) => {
   const record = await readAcceptance();
   if (record?.version !== LEGAL_VERSION) {
     return res.status(403).json({ error: 'Acepta los Términos y condiciones y la Política de privacidad para usar la aplicación' });
@@ -229,12 +145,13 @@ app.post('/api/preview', async (req, res) => {
 });
 
 app.post('/api/chrome/open', async (req, res) => {
-  res.json(await chrome.openChrome());
+  res.json(await chrome.openChrome(auth.currentUser(req)));
 });
 
 app.get('/api/chrome/status', async (req, res) => {
-  const open = await chrome.isRunning();
-  res.json({ open, loggedIn: open ? await chrome.isLoggedIn() : false });
+  const port = chrome.portFor(auth.currentUser(req));
+  const open = await chrome.isRunning(port);
+  res.json({ open, loggedIn: open ? await chrome.isLoggedIn(port) : false, remote: Boolean(REMOTE_VIEW_URL) });
 });
 
 function startStream(res) {
@@ -243,24 +160,30 @@ function startStream(res) {
   return obj => res.write(`${JSON.stringify(obj)}\n`);
 }
 
-async function requireSession() {
-  if (!(await chrome.isLoggedIn())) throw new Error('Abre Chrome e inicia sesión en Mercado Libre primero');
+async function requireSession(user) {
+  if (!(await chrome.isLoggedIn(chrome.portFor(user)))) throw new Error('Abre Chrome e inicia sesión en Mercado Libre primero');
 }
 
 app.post('/api/ml/publish', async (req, res) => {
   const user = auth.currentUser(req);
   const property = await scrapeProperty(String(req.body?.url || ''));
-  await requireSession();
-  const alreadyPublished = await registry.isPublishedByUser(property.id, user);
-  if (alreadyPublished) throw new Error(`Ya publicaste esta propiedad el ${(await registry.getUserInventory(user))[property.id].publishedAt.slice(0, 10)}`);
-
-  const userProfile = auth.getUserProfile(user);
+  await requireSession(user);
+  const userProfile = await auth.getUserProfile(user);
 
   await registry.exclusive(async () => {
     const send = startStream(res);
     try {
-      const result = await publishProperty(property, progress => send({ type: 'progress', ...progress }), userProfile);
-      if (result.published) await registry.markPublished(property, result.url, user);
+      if (await registry.isPublishedByUser(property.id, user)) throw new Error('Ya publicaste esta propiedad');
+      const result = await publishProperty(property, progress => send({ type: 'progress', ...progress }), userProfile, chrome.portFor(user));
+      if (result.published) {
+        try {
+          await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
+        } catch (err) {
+          console.error(err);
+          // The listing exists on Mercado Libre; say so instead of letting it look unpublished.
+          throw new Error(`Se publicó en Mercado Libre (${result.url}) pero no se pudo registrar. Revisa el inventario antes de reintentar.`);
+        }
+      }
       send({ type: 'result', ...result });
     } catch (err) {
       console.error(err);
@@ -271,7 +194,7 @@ app.post('/api/ml/publish', async (req, res) => {
 });
 
 const MAX_BATCH = 50;
-const PAUSE_BETWEEN_MS = 10000;
+const PAUSE_BETWEEN_MS = 1000;
 
 // Accepts either a list of property links (one per line) or a single plusval.com.do search URL.
 async function resolveBatch(source, count, published) {
@@ -282,13 +205,13 @@ async function resolveBatch(source, count, published) {
   for (const line of lines) {
     try {
       const id = extractPropertyId(line);
-      if (!ids.includes(id) && !skipped.includes(id)) (published[id] ? skipped : ids).push(id);
+      if (!ids.includes(id) && !skipped.includes(id)) (published.has(id) ? skipped : ids).push(id);
     } catch {
       invalid.push(line);
     }
   }
   if (!ids.length && !skipped.length && lines.length === 1) {
-    const found = await listPropertyIds(lines[0], count, new Set(Object.keys(published)));
+    const found = await listPropertyIds(lines[0], count, published);
     if (!found.length) throw new Error('No encontré propiedades nuevas en esa búsqueda');
     return { ids: found, invalid: [], skipped: [], fromSearch: true };
   }
@@ -298,12 +221,12 @@ async function resolveBatch(source, count, published) {
 app.post('/api/ml/batch', async (req, res) => {
   const user = auth.currentUser(req);
   const count = Math.min(MAX_BATCH, Math.max(1, Math.floor(Number(req.body?.count) || MAX_BATCH)));
-  await requireSession();
-  const userInventory = await registry.getUserInventory(user);
-  const plan = await resolveBatch(req.body?.source, count, userInventory);
+  await requireSession(user);
+  const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
+  const plan = await resolveBatch(req.body?.source, count, published);
   if (!plan.ids.length) throw new Error('Todas esas propiedades ya están publicadas o no existen');
 
-  const userProfile = auth.getUserProfile(user);
+  const userProfile = await auth.getUserProfile(user);
 
   await registry.exclusive(async () => {
     const send = startStream(res);
@@ -316,11 +239,21 @@ app.post('/api/ml/batch', async (req, res) => {
       if (cancelled) break;
       send({ type: 'item-start', index, id });
       try {
+        if (await registry.isPublishedByUser(id, user)) throw new Error('Ya publicada');
         const property = await scrapeProperty(`https://plusval.com.do/propiedad/${id}`);
         send({ type: 'item-info', index, id, title: property.title });
-        const result = await publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile);
+        const result = await publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user));
         if (result.published) {
-          await registry.markPublished(property, result.url, user);
+          try {
+            await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
+          } catch (err) {
+            // Stop the batch: continuing could publish again something whose record is unknown.
+            console.error(err);
+            send({ type: 'item-done', index, id, status: 'failed', message: `Se publicó en Mercado Libre (${result.url}) pero no se pudo registrar. Lote detenido.` });
+            send({ type: 'batch-done', ...summary, failed: summary.failed + 1, cancelled: false, stoppedByRecordError: true });
+            res.end();
+            return;
+          }
           summary.published++;
           send({ type: 'item-done', index, id, status: 'published', url: result.url });
         } else {
@@ -340,6 +273,66 @@ app.post('/api/ml/batch', async (req, res) => {
   });
 });
 
+const statusOf = check => (check.available === true ? 'available' : check.available === false ? 'unavailable' : 'unknown');
+
+// Checks every published property still exists on Plusval, one at a time, and streams the result.
+app.post('/api/inventory/validate', async (req, res) => {
+  const user = auth.currentUser(req);
+  const inventory = await registry.getUserInventory(user);
+  const send = startStream(res);
+  let cancelled = false;
+  res.on('close', () => { cancelled = !res.writableFinished; });
+  send({ type: 'start', total: inventory.length });
+  let unavailable = 0, unknown = 0;
+  for (const [index, row] of inventory.entries()) {
+    if (cancelled) break;
+    const check = await checkAvailability(row.property_id);
+    await registry.markValidation(user, row.property_id, statusOf(check));
+    if (check.available === false) unavailable++;
+    if (check.available === null) unknown++;
+    send({ type: 'item', index, id: String(row.property_id), title: row.title, mlUrl: row.ml_url, ...check });
+    if (index < inventory.length - 1) await new Promise(r => setTimeout(r, 1000));
+  }
+  send({ type: 'done', total: inventory.length, unavailable, unknown, cancelled });
+  res.end();
+});
+
+// Pause and delete only act on a property Plusval no longer lists, checked again right now.
+async function guardListingAction(user, propertyId, { needPaused }) {
+  const item = await registry.getItem(user, propertyId);
+  if (!item) return { status: 404, error: 'Esa propiedad no está en tu inventario' };
+  const code = mlCodeFromUrl(item.ml_url);
+  if (!code) return { status: 422, error: 'No tengo el código del anuncio en Mercado Libre' };
+  const check = await checkAvailability(item.property_id);
+  await registry.markValidation(user, item.property_id, statusOf(check));
+  if (check.available !== false) {
+    return { status: 409, error: check.available === true ? 'La propiedad sigue disponible en Plusval: no se toca el anuncio' : 'No se pudo comprobar en Plusval: no se toca el anuncio' };
+  }
+  if (needPaused && !item.paused_at) return { status: 409, error: 'Primero hay que pausar el anuncio' };
+  if (!needPaused && item.paused_at) return { status: 409, error: 'El anuncio ya está pausado' };
+  return { item, code };
+}
+
+app.post('/api/listings/pause', async (req, res) => {
+  const user = auth.currentUser(req);
+  const guard = await guardListingAction(user, String(req.body?.propertyId || ''), { needPaused: false });
+  if (guard.error) return res.status(guard.status).json({ error: guard.error });
+  await requireSession(user);
+  const result = await registry.exclusive(() => pauseListing(guard.code, { port: chrome.portFor(user) }));
+  if (result.ok) await registry.markPaused(user, guard.item.property_id);
+  res.status(result.ok ? 200 : 502).json({ ok: result.ok, message: result.message });
+});
+
+app.post('/api/listings/delete', async (req, res) => {
+  const user = auth.currentUser(req);
+  const guard = await guardListingAction(user, String(req.body?.propertyId || ''), { needPaused: true });
+  if (guard.error) return res.status(guard.status).json({ error: guard.error });
+  await requireSession(user);
+  const result = await registry.exclusive(() => deleteListing(guard.code, { port: chrome.portFor(user) }));
+  if (result.ok) await registry.markClosed(user, guard.item.property_id);
+  res.status(result.ok ? 200 : 502).json({ ok: result.ok, message: result.message });
+});
+
 app.get('/api/inventory', async (req, res) => {
   const user = auth.currentUser(req);
   const inventory = await registry.getUserInventory(user);
@@ -347,27 +340,52 @@ app.get('/api/inventory', async (req, res) => {
     id: row.property_id,
     title: row.title,
     publishedAt: row.published_at,
-    mlUrl: row.ml_url
+    mlUrl: row.ml_url,
+    plusvalStatus: row.plusval_status,
+    lastValidatedAt: row.last_validated_at,
+    pausedAt: row.paused_at
   }));
   res.json({ user, items, count: items.length });
 });
 
-app.post('/api/sync/inventory', async (req, res) => {
-  const userId = auth.currentUser(req);
-  if (!userId) return res.status(401).json({ error: 'No estás loggeado' });
-  try {
-    res.json(await syncInventory(userId, req.body || {}));
-  } catch (err) {
-    if (err.status) return res.status(err.status).json({ error: err.message });
-    console.error('Sync error:', err.message);
-    res.status(500).json({ error: 'Error sincronizando inventario' });
-  }
+// Remote view of the server's Chrome (noVNC). The login middleware above already guards /remoto.
+const REMOTE_VIEW_URL = process.env.REMOTE_VIEW_URL || null;
+const remoteProxy = httpProxy.createProxyServer({ target: REMOTE_VIEW_URL || 'http://127.0.0.1:6080', ws: true });
+remoteProxy.on('error', (err, req, res) => {
+  if (res?.writeHead && !res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+  if (res?.end) res.end('Vista remota no disponible');
+});
+app.use('/remoto', (req, res) => {
+  if (!REMOTE_VIEW_URL) return res.status(404).send('Vista remota desactivada');
+  remoteProxy.web(req, res);
 });
 
 app.use((err, req, res, next) => {
   console.error(err);
   res.status(400).json({ error: err.message });
 });
+
+// Re-checks each published property on Plusval 30 days after publication (and every 30 days after that).
+// It only records the result; pausing or deleting always needs a click.
+const VALIDATE_EVERY_DAYS = Number(process.env.VALIDATE_EVERY_DAYS || 30);
+async function runScheduledValidation() {
+  try {
+    const due = await registry.getDueForValidation(VALIDATE_EVERY_DAYS);
+    for (const row of due) {
+      const check = await checkAvailability(row.property_id);
+      await registry.markValidation(row.user_id, row.property_id, statusOf(check));
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    if (due.length) console.log(`Validación programada: ${due.length} propiedades revisadas`);
+  } catch (err) {
+    console.error('Validación programada falló:', err.message);
+  }
+}
+
+function startValidationScheduler() {
+  setTimeout(runScheduledValidation, 2 * 60 * 1000).unref();
+  setInterval(runScheduledValidation, 6 * 60 * 60 * 1000).unref();
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 // 0.0.0.0 so the container/host (Railway) can route traffic in; override with HOST=127.0.0.1 for local-only.
@@ -377,14 +395,18 @@ function start() {
   const server = app.listen(PORT, HOST, () => {
     console.log(`ML Publisher escuchando en ${HOST}:${PORT}`);
   });
-  // Start job processor in background
-  processJobs().catch(err => {
-    console.error('Job processor fatal error:', err);
-    process.exit(1);
+  // WebSocket upgrades bypass Express middleware, so check the session here.
+  server.on('upgrade', (req, socket, head) => {
+    if (!REMOTE_VIEW_URL || !req.url.startsWith('/remoto/') || !auth.currentUser(req)) return socket.destroy();
+    req.url = req.url.slice('/remoto'.length);
+    remoteProxy.ws(req, socket, head);
   });
   return server;
 }
 
-if (require.main === module) start();
+if (require.main === module) {
+  start();
+  startValidationScheduler();
+}
 
 module.exports = { app, start };

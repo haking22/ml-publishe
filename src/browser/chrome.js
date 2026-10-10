@@ -2,14 +2,25 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { chromium } = require('playwright');
 
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const PROFILE_DIR = path.join(__dirname, '..', '..', 'ml-chrome-profile');
+const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const PROFILE_DIR = process.env.CHROME_PROFILE_DIR || path.join(__dirname, '..', '..', 'ml-chrome-profile');
+// Extra launch flags for containers, e.g. "--no-sandbox --disable-dev-shm-usage".
+const EXTRA_FLAGS = (process.env.CHROME_FLAGS || '').split(/\s+/).filter(Boolean);
+// Each user gets their own Chrome profile and debugging port, so each keeps their own Mercado Libre login.
+// User 1 keeps the original profile and port, so its existing session is not lost.
 const PORT = 9333;
-const CDP_URL = `http://127.0.0.1:${PORT}`;
+function portFor(userId) {
+  const id = Number(userId) || 1;
+  return id === 1 ? PORT : 9400 + id;
+}
+function profileFor(userId) {
+  const id = Number(userId) || 1;
+  return id === 1 ? PROFILE_DIR : path.join(path.dirname(PROFILE_DIR), `${path.basename(PROFILE_DIR)}-u${id}`);
+}
 
-async function isRunning() {
+async function isRunning(port = PORT) {
   try {
-    const res = await fetch(`${CDP_URL}/json/version`);
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`);
     return res.ok;
   } catch {
     return false;
@@ -17,11 +28,12 @@ async function isRunning() {
 }
 
 // Launched as a normal Chrome (not via Playwright) so Google sign-in doesn't flag it as automated.
-async function openChrome(url = 'https://www.mercadolibre.com.do/') {
-  if (await isRunning()) {
+async function openChrome(userId = 1, url = 'https://www.mercadolibre.com.do/') {
+  const port = portFor(userId);
+  if (await isRunning(port)) {
     // Chrome ya está abierto: abre una nueva pestaña con Mercado Libre
     try {
-      const { browser, context } = await connect();
+      const { browser, context } = await connect(port);
       try {
         const page = await context.newPage();
         await page.goto(url);
@@ -35,31 +47,32 @@ async function openChrome(url = 'https://www.mercadolibre.com.do/') {
   }
   // Chrome no está abierto: iniciarlo con Mercado Libre
   const child = spawn(CHROME, [
-    `--remote-debugging-port=${PORT}`,
-    `--user-data-dir=${PROFILE_DIR}`,
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profileFor(userId)}`,
     '--no-first-run',
     '--no-default-browser-check',
+    ...EXTRA_FLAGS,
     url
   ], { detached: true, stdio: 'ignore' });
   child.unref();
 
   for (let i = 0; i < 30; i++) {
-    if (await isRunning()) return { alreadyOpen: false };
+    if (await isRunning(port)) return { alreadyOpen: false };
     await new Promise(r => setTimeout(r, 500));
   }
   throw new Error('Chrome no respondió. Ciérralo si ya estaba abierto con este perfil y vuelve a intentar.');
 }
 
-async function connect() {
-  if (!(await isRunning())) throw new Error('Primero abre Chrome desde la app e inicia sesión en Mercado Libre');
-  const browser = await chromium.connectOverCDP(CDP_URL);
+async function connect(port = PORT) {
+  if (!(await isRunning(port))) throw new Error('Primero abre Chrome desde la app e inicia sesión en Mercado Libre');
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
   const context = browser.contexts()[0];
   return { browser, context };
 }
 
-async function isLoggedIn() {
-  if (!(await isRunning())) return false;
-  const { browser, context } = await connect();
+async function isLoggedIn(port = PORT) {
+  if (!(await isRunning(port))) return false;
+  const { browser, context } = await connect(port);
   try {
     const cookies = await context.cookies('https://www.mercadolibre.com.do');
     return cookies.some(c => c.name === 'orgnickp' || c.name === 'ssid');
@@ -69,9 +82,9 @@ async function isLoggedIn() {
   }
 }
 
-async function clearMercadoLibreCookies() {
-  if (!(await isRunning())) return false;
-  const { browser, context } = await connect();
+async function clearMercadoLibreCookies(port = PORT) {
+  if (!(await isRunning(port))) return false;
+  const { browser, context } = await connect(port);
   try {
     await context.clearCookies({ origins: ['https://www.mercadolibre.com.do', 'https://mercadolibre.com.do'] });
     return true;
@@ -80,4 +93,9 @@ async function clearMercadoLibreCookies() {
   }
 }
 
-module.exports = { openChrome, connect, isRunning, isLoggedIn, clearMercadoLibreCookies };
+function launchDedicated(port, profileDir, url = 'https://www.mercadolibre.com.do/') {
+  const child = spawn(CHROME, [`--remote-debugging-port=${port}`, `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', ...EXTRA_FLAGS, url], { detached: true, stdio: 'ignore' });
+  child.unref();
+}
+
+module.exports = { openChrome, connect, isRunning, isLoggedIn, clearMercadoLibreCookies, launchDedicated, portFor, profileFor };

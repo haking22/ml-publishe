@@ -2,25 +2,25 @@
 
 :root {
   /* Core Neutrals */
-  --papel: #FBFCF9;
-  --coralina: #E8EBE4;
-  --caoba: #2E1D15;
-  --caoba-suave: #6E5A4E;
-  --linea: #D5D9CF;
+  --papel: #FFFDF8;
+  --coralina: #F3F0E8;
+  --caoba: #1F1A17;
+  --caoba-suave: #5C5049;
+  --linea: #D9D2C5;
 
   /* Primary Action (Teal) */
-  --mar: #0B6B6A;
-  --mar-bright: #1A8C89;
-  --mar-light: #E0F0EF;
+  --mar: #0D6E6A;
+  --mar-bright: #15918B;
+  --mar-light: #DCEFEC;
   --mar-texto: #FFFFFF;
 
   /* Semantic Colors */
-  --ok: #1E6B3A;
-  --ok-fondo: #E3F0E6;
+  --ok: #1D6B3C;
+  --ok-fondo: #E1F0E5;
   --error: #A3261C;
-  --error-fondo: #F7E6E3;
-  --aviso: #C99400;
-  --aviso-fondo: #F6EDCF;
+  --error-fondo: #F9E6E2;
+  --aviso: #7A5600;
+  --aviso-fondo: #FAEFC9;
 
   /* Typography & Animation */
   --font: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -31,20 +31,21 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --papel: #271C17;
-    --cobalina: #1C1310;
-    --caoba: #EFE7E0;
-    --caoba-suave: #C9B5A8;
-    --linea: #3D2F28;
-    --mar: #5DBAB4;
-    --mar-bright: #7FCEC6;
-    --mar-light: #1C3A37;
-    --mar-texto: #FBFCF9;
-    --ok: #86CF9C;
-    --ok-fondo: #1E2E22;
-    --error: #F0A196;
-    --error-fondo: #3A201B;
-    --aviso-fondo: #3A3122;
+    --papel: #1E1915;
+    --coralina: #13100E;
+    --caoba: #F3EDE6;
+    --caoba-suave: #BBAEA3;
+    --linea: #3A322C;
+    --mar: #5FC2BB;
+    --mar-bright: #86D8D1;
+    --mar-light: #173B39;
+    --mar-texto: #0E1C1B;
+    --ok: #94D8A8;
+    --ok-fondo: #1D2C21;
+    --error: #F2A89E;
+    --error-fondo: #3B211C;
+    --aviso-fondo: #36300F;
+    --aviso: #E6C15C;
   }
 }
 
@@ -163,7 +164,6 @@ h1 {
   color: var(--caoba-suave);
   padding-bottom: 8px;
   border-bottom: 1px solid var(--linea);
-  animation: fadeIn 300ms var(--ease-out) 200ms both;
 }
 
 .user-name {
@@ -179,11 +179,6 @@ h1 {
   color: var(--caoba-suave);
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
 /* Form & Inputs */
 form {
   display: flex;
@@ -195,8 +190,8 @@ input[type=url],
 input[type=number],
 textarea {
   font: inherit;
-  color: var(--caoba);
-  background: var(--papel);
+  color: #111111;
+  background: #FFFFFF;
   border: 1.5px solid var(--linea);
   border-radius: 10px;
   transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
@@ -209,8 +204,9 @@ input[type=number] {
 }
 
 input[type=url]::placeholder,
-input[type=number]::placeholder {
-  color: var(--caoba-suave);
+input[type=number]::placeholder,
+textarea::placeholder {
+  color: #5C5049;
 }
 
 input[type=url]:hover,
@@ -224,7 +220,7 @@ input[type=number]:focus,
 textarea:focus {
   outline: none;
   border-color: var(--mar);
-  box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.1);
+  box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.35);
 }
 
 input[type=url]:invalid:not(:placeholder-shown),
@@ -270,14 +266,16 @@ button,
               box-shadow 150ms var(--ease-out);
 }
 
-button:active {
+/* Press feedback must win over the hover scale on desktop, so hover+active is listed too. */
+button:active,
+button:hover:active {
   transform: scale(0.97);
 }
 
 @media (hover: hover) {
   button:hover,
   .btn:hover {
-    background: #F5F6F4;
+    background: var(--linea);
     transform: scale(1.02);
   }
 
@@ -312,7 +310,7 @@ button:focus-visible,
 }
 
 .status button {
-  min-height: 40px;
+  min-height: 44px;
   padding: 6px 12px;
   font-size: 14px;
   border-radius: 10px;
@@ -470,7 +468,6 @@ summary:focus-visible {
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 15px;
-  animation: slideUp 200ms var(--ease-out);
 }
 
 .msg.ok {
@@ -487,19 +484,8 @@ summary:focus-visible {
 
 .msg.warn {
   background: var(--aviso-fondo);
-  color: #8A6600;
+  color: var(--aviso);
   border-left-color: var(--aviso);
-}
-
-@keyframes slideUp {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .note {
@@ -565,24 +551,24 @@ summary:focus-visible {
 /* Share Button */
 .share-btn {
   min-height: 44px;
-  width: 44px;
-  padding: 10px;
-  border-radius: 50%;
+  padding: 10px 16px;
+  border-radius: 10px;
   background: var(--papel);
+  color: var(--caoba);
   border: 1.5px solid var(--linea);
   display: flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  font-size: 20px;
+  font-size: 15px;
+  font-weight: 600;
   cursor: pointer;
   transition: transform 160ms var(--ease-out), background-color 150ms var(--ease-out);
 }
 
 @media (hover: hover) {
   .share-btn:hover {
-    background: #F5F6F4;
-    transform: scale(1.1);
+    background: var(--linea);
   }
 }
 
@@ -608,18 +594,6 @@ summary:focus-visible {
   font-size: 14px;
   font-weight: 500;
   z-index: 100;
-  animation: slideUp 200ms var(--ease-out), slideDown 200ms var(--ease-out) 2800ms forwards;
-}
-
-@keyframes slideDown {
-  from {
-    transform: translateY(0);
-    opacity: 1;
-  }
-  to {
-    transform: translateY(100px);
-    opacity: 0;
-  }
 }
 
 /* Responsive: Mobile */
@@ -758,7 +732,6 @@ summary:focus-visible {
 }
 
 section {
-  animation: fadeIn 200ms var(--ease-out);
 }
 
 section[hidden] {
@@ -784,8 +757,8 @@ section[hidden] {
   min-height: 120px;
   padding: 12px 16px;
   font: 15px/1.5 var(--font);
-  color: var(--caoba);
-  background: var(--coralina);
+  color: #111111;
+  background: #FFFFFF;
   border: 1.5px solid var(--linea);
   border-radius: 10px;
   resize: vertical;
@@ -795,7 +768,7 @@ section[hidden] {
 .batch textarea:focus {
   outline: none;
   border-color: var(--mar);
-  box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.1);
+  box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.35);
 }
 
 .batch-textarea-actions {
@@ -806,7 +779,7 @@ section[hidden] {
 
 .batch-textarea-actions button {
   flex: 1;
-  min-height: 40px;
+  min-height: 44px;
   padding: 8px 12px;
   font-size: 14px;
   border-radius: 10px;
@@ -847,8 +820,8 @@ section[hidden] {
   min-height: 44px;
   padding: 12px 16px;
   font: inherit;
-  color: var(--caoba);
-  background: var(--coralina);
+  color: #111111;
+  background: #FFFFFF;
   border: 1.5px solid var(--linea);
   border-radius: 10px;
   transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
@@ -857,7 +830,7 @@ section[hidden] {
 .batch-row input[type=number]:focus {
   outline: none;
   border-color: var(--mar);
-  box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.1);
+  box-shadow: 0 0 0 3px rgba(11, 107, 106, 0.35);
 }
 
 .batch-result {
@@ -867,6 +840,7 @@ section[hidden] {
 @media (max-width: 640px) {
   .batch textarea {
     min-height: 160px;
+    font-size: 16px; /* below 16px, iOS Safari zooms in on focus */
   }
 
   .batch-row {
@@ -945,6 +919,9 @@ footer nav {
 }
 
 footer a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   color: var(--mar);
   text-decoration: none;
   border-bottom: 1px solid transparent;
@@ -1021,4 +998,213 @@ footer a:hover {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Lote: controles, avisos y resumen de errores */
+.muted { color: var(--caoba-suave); margin-top: 16px; }
+.err-text { color: var(--error); margin-top: 16px; }
+.batch-controls { display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
+.stop-btn {
+  background: var(--coralina);
+  color: var(--caoba);
+  border: 1.5px solid var(--linea);
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 52px;
+}
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10000;
+  padding: 16px;
+}
+.overlay-card {
+  background: var(--papel);
+  border-radius: 14px;
+  padding: 32px;
+  max-width: 500px;
+  width: 100%;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
+}
+.overlay-card h2 { margin: 0 0 16px; color: var(--error); font-size: 20px; font-weight: 700; }
+.overlay-text { margin: 0 0 16px; color: var(--caoba); white-space: pre-wrap; }
+.overlay-list { margin: 8px 0 16px; padding-left: 20px; color: var(--caoba); }
+.overlay-list li { margin: 6px 0; }
+.overlay-input {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  margin: 12px 0 16px;
+  font: inherit;
+  color: var(--caoba);
+  background: var(--coralina);
+  border: 1.5px solid var(--linea);
+  border-radius: 10px;
+}
+.overlay-btn { width: 100%; min-height: 52px; font-size: 16px; font-weight: 600; }
+.error-summary {
+  margin-top: 24px;
+  padding: 16px;
+  background: var(--error-fondo);
+  border-radius: 10px;
+  border-left: 4px solid var(--error);
+}
+.error-summary h3 { margin: 0 0 12px; color: var(--error); font-size: 16px; }
+.error-summary ul { margin: 0; padding-left: 20px; color: var(--caoba); }
+.error-summary li { margin: 6px 0; font-size: 14px; }
+
+/* Pestaña Inventario: bloque de validación */
+/* El script hace prepend de estado, alerta y resultados en #inventoryContent.
+   El orden flex deja el bloque de acción arriba, los resultados debajo y el inventario al final. */
+#inventoryContent {
+  display: flex;
+  flex-direction: column;
+}
+
+.validate-block {
+  order: -1;
+  margin-top: 16px;
+}
+
+.validate-block h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--caoba);
+}
+
+.validate-block .validate-hint {
+  margin: 4px 0 0;
+  font-size: 15px;
+}
+
+.validate-block .validate-btn {
+  display: flex;
+  width: 100%;
+  min-height: 48px;
+  margin-top: 16px;
+}
+
+.inventory-block {
+  order: 1;
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid var(--linea);
+}
+
+.inventory-block .muted {
+  margin: 0;
+}
+
+@media (min-width: 641px) {
+  .validate-block .validate-btn {
+    width: max-content;
+    min-width: 240px;
+  }
+}
+
+/* Validación: barra de avance nativa, con la paleta del proyecto */
+.inventory-block progress {
+  width: 100%;
+  height: 10px;
+  margin: 12px 0 4px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: var(--linea);
+  overflow: hidden;
+}
+.inventory-block progress::-webkit-progress-bar { background: var(--linea); border-radius: 999px; }
+.inventory-block progress::-webkit-progress-value { background: var(--mar); border-radius: 999px; }
+.inventory-block progress::-moz-progress-bar { background: var(--mar); border-radius: 999px; }
+
+/* Pestañas: ocupan el ancho disponible y el texto puede dividirse, para que no salgan de la pantalla en móviles */
+.modes {
+  display: flex;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.modes button {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 8px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+/* Acciones sobre anuncios de Mercado Libre: pausar y eliminar */
+.action-btn {
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1.5px solid var(--linea);
+  background: var(--papel);
+  color: var(--caoba);
+  font-weight: 600;
+  cursor: pointer;
+}
+.action-btn.danger {
+  background: var(--error-fondo);
+  border-color: var(--error);
+  color: var(--error);
+}
+.action-btn:disabled { cursor: not-allowed; opacity: 0.7; }
+
+/* Inventory as a table. The wrapper scrolls sideways on phones so the page itself never does. */
+.table-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1.5px solid var(--linea);
+  border-radius: 12px;
+}
+
+.inv-table {
+  width: 100%;
+  min-width: 960px;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.inv-table caption {
+  text-align: left;
+  padding: 10px 12px;
+  color: var(--caoba-suave);
+}
+
+.inv-table th,
+.inv-table td {
+  padding: 10px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-top: 1px solid var(--linea);
+}
+
+.inv-table thead th {
+  font-weight: 600;
+  background: var(--papel);
+}
+
+.inv-table tbody th {
+  font-weight: 500;
+  max-width: 320px;
+}
+
+.inv-table .state,
+.inv-table .action-btn {
+  display: inline-block;
+  margin: 2px 6px 2px 0;
+}
+
+.inv-table .action-btn {
+  min-height: 44px;
 }
