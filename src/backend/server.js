@@ -12,6 +12,7 @@ const { checkAvailability } = require('./services/availability');
 const { pauseListing, deleteListing, mlCodeFromUrl } = require('../browser/listings');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
 const registry = require('./registry');
+const { recordError, resolveErrors } = require('./publish-errors');
 
 const auth = require('./auth');
 
@@ -330,9 +331,11 @@ app.post('/api/ml/batch', async (req, res) => {
         if (outcome.ok) {
           summary.published++;
           send({ type: 'item-done', index, id, status: 'published', url: outcome.url });
+          await resolveErrors(user, id).catch(console.error);
           break;
         }
         send({ type: 'item-done', index, id, status: 'failed', message: outcome.message, choice: outcome.choice });
+        await recordError(user, batchId, id, null, outcome.message).catch(console.error);
         send({ type: 'awaiting-decision', batchId, index, id, message: outcome.message, choice: outcome.choice });
         const decision = await waitForDecision(batchId, user, outcome.choice);
         if (decision === 'retry') {
