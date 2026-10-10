@@ -25,6 +25,34 @@ const ADDRESS_PLACEHOLDER = 'Incluye calle, número, comuna y ciudad.';
 
 class StopError extends Error {}
 
+// Mercado Libre confirms each part of the form with its own "Continuar" button, identified by a task id.
+const STAGE_TASKS = {
+  'Ubicación': ['location_task'],
+  'Fotos': ['picture_uploader_task'],
+  'Características': ['secondary_tech_specs_task'],
+  'Título y descripción': ['title_task', 'description_task'],
+  'Precio y contacto': ['composited_prices_task', 'sellerContact_task']
+};
+const TASK_LABELS = {
+  location_task: 'Ubicación',
+  picture_uploader_task: 'Fotos',
+  secondary_tech_specs_task: 'Características',
+  title_task: 'Título',
+  description_task: 'Descripción',
+  composited_prices_task: 'Precio',
+  sellerContact_task: 'Contacto'
+};
+
+// The tasks still to confirm when a stage stopped at `task`. Null when the stage has no tasks to resume.
+function pendingTasks(stage, task) {
+  const tasks = STAGE_TASKS[stage];
+  if (!tasks) return null;
+  const at = tasks.indexOf(task);
+  return tasks.slice(at < 0 ? 0 : at);
+}
+
+const trace = (...args) => { if (process.env.TRACE) console.log('[trace:publisher]', ...args); };
+
 let lastChoice = null;
 // Set only by inspection scripts: called with (page, stepName) while a step is on screen.
 let inspector = null;
@@ -48,25 +76,47 @@ async function compressPhoto(bytes) {
   }
 }
 
+const PHOTO_CONCURRENCY = 4;
+
+async function fetchPhoto(src) {
+  try {
+    const res = await fetch(src, { signal: AbortSignal.timeout(30000) });
+    if (!res.ok) return null;
+    const original = Buffer.from(await res.arrayBuffer());
+    const bytes = await compressPhoto(original);
+    return { src, bytes, recompressed: bytes !== original };
+  } catch {
+    // A photo that times out or fails is skipped; the listing goes up with the rest.
+    return null;
+  }
+}
+
 async function downloadPhotos(images) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mlpub-'));
+  const wanted = images.slice(0, 30);
+  // Download and compress a few at a time, but keep the original order for the listing.
+  const fetched = new Array(wanted.length).fill(null);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(PHOTO_CONCURRENCY, wanted.length) }, async () => {
+    while (next < wanted.length) {
+      const i = next++;
+      fetched[i] = await fetchPhoto(wanted[i]);
+    }
+  }));
+
   const files = [];
   let total = 0;
-  for (const [i, src] of images.slice(0, 30).entries()) {
+  for (const [i, photo] of fetched.entries()) {
+    if (!photo || total + photo.bytes.length > MAX_TOTAL_PHOTO_BYTES) continue;
     try {
-      const res = await fetch(src, { signal: AbortSignal.timeout(30000) });
-      if (!res.ok) continue;
-      const original = Buffer.from(await res.arrayBuffer());
-      const bytes = await compressPhoto(original);
-      if (total + bytes.length > MAX_TOTAL_PHOTO_BYTES) continue;
       // A compressed photo is always JPEG, so it gets a .jpg name whatever the source format was.
-      const ext = bytes !== original ? '.jpg' : (path.extname(new URL(src).pathname) || '.jpg');
+      const ext = photo.recompressed ? '.jpg' : (path.extname(new URL(photo.src).pathname) || '.jpg');
       const file = path.join(dir, `${String(i + 1).padStart(2, '0')}${ext}`);
-      await fs.writeFile(file, bytes);
-      total += bytes.length;
+      await fs.writeFile(file, photo.bytes);
+      total += photo.bytes.length;
       files.push(file);
     } catch {
-      // A photo that times out or fails is skipped; the listing goes up with the rest.
+      // A photo that cannot be written is skipped like one that failed to download.
     }
   }
   return files;
@@ -76,8 +126,11 @@ async function confirmTask(page, task, label) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
   await btn.waitFor({ timeout: 15000 });
   for (let i = 0; i < 20 && await btn.isDisabled(); i++) await page.waitForTimeout(500);
-  if (await btn.isDisabled()) {
+  const disabled = await btn.isDisabled();
+  trace('confirm', task, disabled ? 'continuar DISABLED' : 'continuar active, clicking', page.url().slice(0, 120));
+  if (disabled) {
     const err = new StopError(`No se pudo confirmar "${label}": Mercado Libre pide un dato que falta. Complétalo en Chrome.`);
+    err.task = task;
     if (lastChoice?.options.length) err.choice = lastChoice;
     throw err;
   }
@@ -114,6 +167,84 @@ async function pickFromDialog(page, trigger, text) {
   lastChoice = { field: trigger.replace(/^#|-trigger$/g, ''), wanted: text, options };
   console.warn(`Sin "${text}" en ${trigger}. Opciones: ${options.join(', ')}`);
   return false;
+}
+
+// Picks the option that names `wanted`: an exact match, then the closest one that starts with it or contains it.
+function chooseOption(options, wanted) {
+  const target = normalizeText(wanted);
+  if (!target || !options.length) return null;
+  const named = options.map(text => ({ text, norm: normalizeText(text) }));
+  const closest = list => list.sort((a, b) => a.norm.length - b.norm.length)[0];
+  const found = named.find(o => o.norm === target)
+    || closest(named.filter(o => o.norm.startsWith(target)))
+    || closest(named.filter(o => o.norm.includes(target)))
+    || (named.length === 1 ? named[0] : null);
+  return found ? found.text : null;
+}
+
+async function readDialogOptions(dialog) {
+  return (await dialog.innerText()).split('\n').map(s => s.trim()).filter(s => s && s !== 'Buscar' && s !== 'No hay resultados');
+}
+
+// Like pickFromDialog, but the wanted text only has to name the option (Plusval says "Santiago", Mercado Libre lists "Santiago de los Caballeros").
+async function pickLoose(page, trigger, wanted) {
+  const btn = page.locator(trigger);
+  for (let i = 0; i < 10 && await btn.isDisabled(); i++) await page.waitForTimeout(500);
+  if (await btn.isDisabled()) {
+    trace('field stays disabled', trigger, 'wanted', wanted);
+    console.warn(`${trigger} sigue desactivado; Mercado Libre no deja elegir "${wanted}".`);
+    return false;
+  }
+  await btn.click();
+  const dialog = page.locator(`[id="${await btn.getAttribute('aria-controls')}"]`);
+  await dialog.waitFor();
+  const search = dialog.locator('input').first();
+  if (await search.count()) await search.pressSequentially(wanted, { delay: 60 });
+  await page.waitForTimeout(1200);
+  let options = await readDialogOptions(dialog);
+  let pick = chooseOption(options, wanted);
+  if (!pick && await search.count()) {
+    await search.fill('');
+    await page.waitForTimeout(1000);
+    options = await readDialogOptions(dialog);
+    pick = chooseOption(options, wanted);
+  }
+  if (!pick) {
+    await page.keyboard.press('Escape');
+    lastChoice = { field: trigger.replace(/^#|-trigger$/g, ''), wanted, options };
+    console.warn(`Sin "${wanted}" en ${trigger}. Opciones: ${options.join(', ')}`);
+    return false;
+  }
+  await dialog.getByText(pick, { exact: true }).first().click();
+  await page.waitForTimeout(1500);
+  trace('picked', trigger, pick);
+  return pick;
+}
+
+// When the address does not give Mercado Libre the city or neighborhood, it asks for them in a "Necesitamos un dato más" dialog.
+async function fillMissingLocation(page, property) {
+  const { sector, city } = property.location;
+  const isEmpty = async trigger => {
+    const btn = page.locator(trigger);
+    return (await btn.count()) > 0 && await btn.isVisible().catch(() => false) && /^Escribe /i.test((await btn.innerText()).trim());
+  };
+  // Mercado Libre sometimes keeps these fields locked: leave the dialog open and ask the user to fill it in Chrome.
+  const askUser = (what, wanted) => {
+    const err = new StopError(`Mercado Libre no dejó elegir ${what} "${wanted}". Escríbelo en Chrome, confirma la ventana "Necesitamos un dato más" y pulsa "Continuar con esta propiedad".`);
+    err.task = 'location_task';
+    if (lastChoice?.options.length) err.choice = lastChoice;
+    return err;
+  };
+  let asked = false;
+  if (await isEmpty('#city-trigger')) {
+    asked = true;
+    if (!(await pickLoose(page, '#city-trigger', city))) throw askUser('la ciudad', city);
+  }
+  if (await isEmpty('#neighborhood-trigger')) {
+    asked = true;
+    if (!(await pickLoose(page, '#neighborhood-trigger', sector))) throw askUser('el barrio', sector);
+  }
+  return asked;
 }
 
 async function startNewListing(page) {
@@ -220,9 +351,39 @@ async function fillLocation(page, property) {
     await pickFromDialog(page, '#state-trigger', target[0]);
     await pickFromDialog(page, '#city-trigger', target[1]);
   }
+  // Confirming the "Necesitamos un dato más" dialog leaves the usual Continuar still to press.
+  if (await fillMissingLocation(page, property)) await confirmTask(page, 'location_task', 'Ubicación');
   await showExactAddress(page);
   await confirmTask(page, 'location_task', 'Ubicación');
   return suggestion;
+}
+
+// Mercado Libre keeps Continuar disabled and shows progress indicators while photos upload; poll until both are over.
+async function waitForPhotosUploaded(page, timeoutMs = 120000) {
+  const read = () => page.evaluate(() => {
+    const input = document.querySelector('input[id^="input-omni-photo-uploader"]');
+    let root = input;
+    for (let k = 0; k < 10 && root && !root.querySelector('img'); k++) root = root.parentElement;
+    const loaded = root ? [...root.querySelectorAll('img')].filter(i => i.complete && i.naturalWidth > 0).length : 0;
+    const busy = root ? root.querySelectorAll('[role=progressbar],[class*=progress],[class*=spinner],[class*=loading]').length : 0;
+    const btn = document.getElementById('task-footer__primary-button--picture_uploader_task');
+    return { loaded, busy, enabled: !!btn && !btn.disabled };
+  });
+  const started = Date.now();
+  let last = null, steady = 0;
+  while (Date.now() - started < timeoutMs) {
+    const now = await read();
+    const done = now.enabled && now.busy === 0 && now.loaded > 0;
+    steady = done && last && now.loaded === last.loaded ? steady + 1 : 0;
+    if (steady >= 3) {
+      trace('photos ready', JSON.stringify(now), `${((Date.now() - started) / 1000).toFixed(1)}s`);
+      return now;
+    }
+    last = now;
+    await page.waitForTimeout(500);
+  }
+  trace('photos wait timed out', JSON.stringify(last));
+  return last;
 }
 
 async function uploadPhotos(page, property) {
@@ -231,13 +392,11 @@ async function uploadPhotos(page, property) {
     if (!files.length) throw new StopError('No se pudo descargar ninguna foto de Plusval. Revisa que la propiedad tenga fotos y vuelve a intentar.');
     // Large photo sets can take well over the 30 s default to hand over to the browser.
     await page.locator('input[id^="input-omni-photo-uploader"]').setInputFiles(files, { timeout: 180000 });
-    await page.waitForTimeout(5000 + files.length * 1500);
   } finally {
     if (files.length) await fs.rm(path.dirname(files[0]), { recursive: true, force: true });
   }
-  // Uploads can take a while on large photos; wait for the button instead of skipping it.
+  await waitForPhotosUploaded(page);
   const btn = page.locator('#task-footer__primary-button--picture_uploader_task');
-  for (let i = 0; i < 120 && await btn.isDisabled(); i++) await page.waitForTimeout(1000);
   if (!(await btn.isDisabled())) {
     await btn.click();
     await page.waitForTimeout(2500);
@@ -338,13 +497,13 @@ async function fillSpecs(page, property) {
   await confirmTask(page, P, 'Características');
 }
 
-async function fillText(page, property) {
-  const title = page.locator('#title_input');
-  await title.waitFor({ timeout: 15000 });
-  await inspector?.(page, 'Título');
-  await title.fill(property.title.slice(0, 200));
-  await confirmTask(page, 'title_task', 'Título');
+async function goToPricing(page) {
+  await page.getByText('Ir al siguiente paso').click();
+  await page.waitForURL(/list-step-two/, { timeout: 20000 });
+  await page.waitForTimeout(2500);
+}
 
+async function fillDescription(page, property) {
   const description = page.locator('#description_input');
   if (!(await description.isVisible().catch(() => false))) {
     await page.getByText('Descripción', { exact: true }).first().click();
@@ -353,10 +512,16 @@ async function fillText(page, property) {
   await inspector?.(page, 'Descripción');
   await description.fill(`${property.description}\n\nID: ${property.id}`);
   await confirmTask(page, 'description_task', 'Descripción');
+  await goToPricing(page);
+}
 
-  await page.getByText('Ir al siguiente paso').click();
-  await page.waitForURL(/list-step-two/, { timeout: 20000 });
-  await page.waitForTimeout(2500);
+async function fillText(page, property) {
+  const title = page.locator('#title_input');
+  await title.waitFor({ timeout: 15000 });
+  await inspector?.(page, 'Título');
+  await title.fill(property.title.slice(0, 200));
+  await confirmTask(page, 'title_task', 'Título');
+  await fillDescription(page, property);
 }
 
 async function fillPriceAndContact(page, property, phone) {
@@ -373,7 +538,10 @@ async function fillPriceAndContact(page, property, phone) {
   await price.fill(String(Math.round(property.price || 0)));
   await price.press('Tab');
   await confirmTask(page, 'composited_prices_task', 'Precio');
+  await fillContact(page, phone);
+}
 
+async function fillContact(page, phone) {
   for (const label of ['WhatsApp (obligatorio)', 'Teléfono']) {
     const input = page.locator(`input[aria-label="${label}"]`);
     await input.click();
@@ -381,6 +549,25 @@ async function fillPriceAndContact(page, property, phone) {
     await input.press('Tab');
   }
   await confirmTask(page, 'sellerContact_task', 'Contacto');
+}
+
+// The user fixed what was missing in the open Chrome tab: confirm where it stopped and finish that stage.
+async function resumeStage(page, property, phone, resume) {
+  const [first] = pendingTasks(resume.stage, resume.task);
+  await confirmTask(page, first, TASK_LABELS[first]);
+  if (first === 'title_task') await fillDescription(page, property);
+  else if (first === 'description_task') await goToPricing(page);
+  else if (first === 'composited_prices_task') await fillContact(page, phone);
+}
+
+// Each listing form has its own id in the URL; resuming only in that tab avoids touching another listing's form.
+function formIdOf(url) {
+  return String(url).match(/publicar-inmueble\/([^/?#]+)/)?.[1] || null;
+}
+
+function findFormPage(context, formId) {
+  if (!formId) return null;
+  return context.pages().find(p => !p.isClosed() && formIdOf(p.url()) === formId) || null;
 }
 
 const STAGES = ['Abriendo formulario', 'Categoría', 'Ubicación', 'Fotos', 'Características', 'Título y descripción', 'Precio y contacto', 'Publicando'];
@@ -391,33 +578,53 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   if (!phone) throw new Error('Agrega tu celular en tu perfil antes de publicar.');
 
   const { browser, context } = await connect(port);
-  let page;
-  try {
-    page = await context.newPage();
-  } catch (err) {
-    await browser.close();
-    throw err;
+  let page = options.resume ? findFormPage(context, options.resume.form) : null;
+  const resumed = !!page;
+  trace('start', JSON.stringify({ resume: options.resume || null, tabFound: resumed, openTabs: context.pages().length }));
+  if (!page) {
+    try {
+      page = await context.newPage();
+    } catch (err) {
+      await browser.close();
+      throw err;
+    }
   }
   const steps = [];
-  const stage = name => onProgress({ stage: name, index: STAGES.indexOf(name), total: STAGES.length });
+  let currentStage = 'Abriendo formulario';
+  const stage = name => {
+    currentStage = name;
+    onProgress({ stage: name, index: STAGES.indexOf(name), total: STAGES.length });
+  };
+  const runners = {
+    'Categoría': async () => steps.push(`Categoría: ${await chooseCategory(page, property)} > ${property.operation || 'Venta'}`),
+    'Ubicación': async () => steps.push(`Ubicación: ${await fillLocation(page, property)}`),
+    'Fotos': async () => steps.push(`Fotos: ${await uploadPhotos(page, property)}`),
+    'Características': async () => { await fillSpecs(page, property); steps.push('Características'); },
+    'Título y descripción': async () => { await fillText(page, property); steps.push('Título y descripción'); },
+    'Precio y contacto': async () => { await fillPriceAndContact(page, property, phone); steps.push('Precio y contacto'); }
+  };
+  const middle = Object.keys(runners);
   try {
-    stage('Abriendo formulario');
-    await startNewListing(page);
-    stage('Categoría');
-    steps.push(`Categoría: ${await chooseCategory(page, property)} > ${property.operation || 'Venta'}`);
-    stage('Ubicación');
-    steps.push(`Ubicación: ${await fillLocation(page, property)}`);
-    stage('Fotos');
-    steps.push(`Fotos: ${await uploadPhotos(page, property)}`);
-    stage('Características');
-    await fillSpecs(page, property);
-    steps.push('Características');
-    stage('Título y descripción');
-    await fillText(page, property);
-    steps.push('Título y descripción');
-    stage('Precio y contacto');
-    await fillPriceAndContact(page, property, phone);
-    steps.push('Precio y contacto');
+    let next = 0;
+    const resume = options.resume;
+    if (resumed && pendingTasks(resume.stage, resume.task)) {
+      lastChoice = null;
+      await page.bringToFront();
+      stage(resume.stage);
+      await resumeStage(page, property, phone, resume);
+      steps.push(`${resume.stage} (reanudado)`);
+      next = middle.indexOf(resume.stage) + 1;
+    } else if (resumed && resume.stage === 'Publicando') {
+      await page.bringToFront();
+      next = middle.length;
+    } else {
+      stage('Abriendo formulario');
+      await startNewListing(page);
+    }
+    for (const name of middle.slice(next)) {
+      stage(name);
+      await runners[name]();
+    }
 
     if (options.dryRun) return { published: false, dryRun: true, steps };
     stage('Publicando');
@@ -428,17 +635,21 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     return { published: true, steps, url: link };
   } catch (err) {
     await page.bringToFront().catch(() => {});
+    const where = { stage: currentStage, task: err.task, form: formIdOf(page.url()) };
+    trace('failure', JSON.stringify({ where, error: err.message.split('\n')[0], kind: err instanceof StopError ? 'StopError' : 'Error', stack: String(err.stack || '').split('\n').slice(1, 3).join(' <- ').trim() }));
     // A captcha makes every later step time out; say what really happened and leave the tab open.
     if (/captcha/i.test(page.url())) {
-      return { published: false, stopped: true, captcha: true, steps, message: 'Mercado Libre pidió un captcha. Resuélvelo en la pestaña de Chrome que quedó abierta y vuelve a intentar.' };
+      return { published: false, stopped: true, captcha: true, steps, resume: where, message: 'Mercado Libre pidió un captcha. Resuélvelo en la pestaña de Chrome que quedó abierta y vuelve a intentar.' };
     }
-    if (err instanceof StopError) return { published: false, stopped: true, steps, message: err.message, choice: err.choice };
+    if (err instanceof StopError) return { published: false, stopped: true, steps, resume: where, message: err.message, choice: err.choice };
     console.error(`Publicación falló tras [${steps.join(' → ') || 'inicio'}]: ${err.message.split('\n')[0]}`);
-    throw new Error('No se pudo publicar. Revisa Chrome y vuelve a intentar.');
+    const failure = new Error('No se pudo publicar. Revisa Chrome y vuelve a intentar.');
+    failure.resume = where;
+    throw failure;
   } finally {
     // Disconnects only; a tab that did not publish stays open for review.
     await browser.close();
   }
 }
 
-module.exports = { publishProperty, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, MAX_PHOTO_SIDE };
+module.exports = { publishProperty, pendingTasks, formIdOf, chooseOption, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, MAX_PHOTO_SIDE };

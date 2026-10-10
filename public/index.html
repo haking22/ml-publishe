@@ -59,6 +59,7 @@
         <button type="button" id="batchClear" title="Limpiar texto">Limpiar</button>
       </div>
       <p class="hint">Las propiedades que ya publicaste se saltan. Con un link de búsqueda tomo las primeras que aún no estén publicadas.</p>
+      <p class="hint" id="batchFound" aria-live="polite"></p>
       <div class="batch-row">
         <div class="count">
           <label for="batchCount">Cantidad</label>
@@ -504,6 +505,28 @@ $('#batchCount').addEventListener('input', () => {
   $('#batchBtn').textContent = countLabel(n);
 });
 
+let countTimer = null, countSeq = 0;
+$('#batchSource').addEventListener('input', () => {
+  clearTimeout(countTimer);
+  const seq = ++countSeq;
+  const found = $('#batchFound');
+  const source = $('#batchSource').value.trim();
+  if (!source) { found.textContent = ''; return; }
+  countTimer = setTimeout(async () => {
+    found.textContent = 'Contando propiedades en la lista…';
+    const data = await api('/api/ml/batch/count', { source }).catch(err => ({ count: 0, error: err.message }));
+    if (seq !== countSeq) return;
+    const n = Math.max(1, Math.min(50, data.count || 0));
+    if (data.count) {
+      $('#batchCount').value = n;
+      $('#batchBtn').textContent = countLabel(n);
+      found.textContent = `Encontré ${data.count} ${data.count === 1 ? 'propiedad nueva' : 'propiedades nuevas'} en la lista.`;
+    } else {
+      found.textContent = data.error || 'No encontré propiedades nuevas en esa lista.';
+    }
+  }, 900);
+});
+
 $('#batchPaste').addEventListener('click', async e => {
   e.preventDefault();
   try {
@@ -574,8 +597,19 @@ $('#batchForm').addEventListener('submit', async e => {
       placeholder: `Confirma: ya escribiste "${choice.wanted.toLowerCase()}" en Chrome`,
       className: 'overlay-input'
     }) : null;
-    const title = el('h2', { id: 'alertTitle', textContent: 'La publicación se detuvo' });
-    const ok = el('button', { type: 'button', className: 'primary overlay-btn', textContent: 'Continuar', onclick: () => close() });
+    const title = el('h2', { id: 'alertTitle', textContent: 'No se pudo publicar esta propiedad' });
+    const retry = el('button', { type: 'button', className: 'primary overlay-btn', textContent: 'Continuar con esta propiedad', disabled: !!choice?.options?.length, onclick: () => close({ action: 'retry', answer: input?.value || '' }) });
+    const ok = el('button', { type: 'button', className: 'overlay-btn', textContent: 'Seguir con la siguiente', onclick: () => close({ action: 'continue' }) });
+    const halt = el('button', { type: 'button', className: 'overlay-btn', textContent: 'Detener lote', onclick: () => close({ action: 'stop' }) });
+    if (input) {
+      const norm = text => text.normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
+      input.addEventListener('input', () => {
+        retry.disabled = norm(input.value) !== norm(choice.wanted);
+      });
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !retry.disabled) { e.preventDefault(); retry.click(); }
+      });
+    }
     const modal = el('div', { className: 'overlay-card' },
       title,
       el('p', { className: 'overlay-text', textContent: message }),
@@ -585,7 +619,7 @@ $('#batchForm').addEventListener('submit', async e => {
         el('ul', { className: 'overlay-list' }, ...choice.options.map(o => el('li', { textContent: o }))),
         input
       ] : []),
-      ok
+      el('div', { className: 'overlay-actions' }, retry, ok, halt)
     );
     modal.setAttribute('role', 'alertdialog');
     modal.setAttribute('aria-modal', 'true');
@@ -593,52 +627,40 @@ $('#batchForm').addEventListener('submit', async e => {
     overlay.append(modal);
 
     // The page behind the alert stops taking focus and clicks until the user answers.
-    const onKey = e => { if (e.key === 'Escape') close(); };
-    const close = () => {
+    const onKey = e => { if (e.key === 'Escape') close({ action: 'stop' }); };
+    const close = decision => {
       document.removeEventListener('keydown', onKey);
       overlay.remove();
       $('main').inert = false;
       previous?.focus?.();
-      resolve();
+      resolve(decision);
     };
     $('main').inert = true;
     document.addEventListener('keydown', onKey);
     document.body.append(overlay);
-    ok.focus();
+    (input || retry).focus();
   });
 
-  // Retries one listing on its own, with its own signal, after the user dismissed the alert.
-  const retryItem = async (index, id) => {
-    setState(index, 'Reintentando…');
-    let ok = false, msg = '';
-    try {
-      await publishOne(`https://plusval.com.do/propiedad/${id}`, async ev => {
-        if (ev.type === 'progress') setState(index, `${ev.stage}…`);
-        else if (ev.type === 'result') {
-          if (ev.published) {
-            ok = true;
-            rows[index].state.replaceChildren(ev.url ? el('a', { href: ev.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
-            rows[index].state.className = 'state ok';
-          } else msg = ev.message || 'No se publicó';
-        } else if (ev.type === 'error') msg = ev.error;
-      }, new AbortController().signal);
-    } catch (err) {
-      msg = err.message;
-    }
-    if (!ok) {
-      setState(index, 'Error (reintento falló)', 'err');
-      errors.push({ name: rows[index].name.textContent, message: msg });
-    }
-    return ok;
-  };
-
-  const onFailure = async evt => {
+  // The server waits for this answer before it starts the next listing.
+  const onDecision = async evt => {
     const name = rows[evt.index].name.textContent;
-    setState(evt.index, 'Error', 'err');
-    label.textContent = `Detenida en: ${name}`;
-    await showAlert(`${name}: ${evt.message}`, evt.choice);
-    await retryItem(evt.index, evt.id);
-    label.textContent = 'Lote detenido. Pega de nuevo las pendientes para seguir.';
+    label.textContent = `Esperando tu decisión: ${name}`;
+    let text = `${name}: ${evt.message}`;
+    while (true) {
+      const decision = await showAlert(text, evt.choice);
+      const res = await fetch('/api/ml/batch/decision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ batchId: evt.batchId, action: decision.action, answer: decision.answer })
+      });
+      if (res.ok) {
+        label.textContent = decision.action === 'retry' ? 'Reintentando esta propiedad…' : decision.action === 'continue' ? 'Siguiendo con la siguiente propiedad…' : 'Deteniendo el lote…';
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      text = `${name}: ${data.error || 'No se pudo enviar tu decisión'}`;
+    }
   };
 
   try {
@@ -675,10 +697,17 @@ $('#batchForm').addEventListener('submit', async e => {
           row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
           row.state.className = 'state ok';
         } else {
-          controller.abort();
-          onFailure(evt);
+          setState(evt.index, 'Error', 'err');
+          errors.push({ name: rows[evt.index].name.textContent, message: evt.message });
         }
         draw();
+      } else if (evt.type === 'awaiting-decision') {
+        onDecision(evt);
+      } else if (evt.type === 'retrying') {
+        const name = rows[evt.index].name.textContent;
+        const at = errors.findIndex(e => e.name === name);
+        if (at >= 0) errors.splice(at, 1);
+        setState(evt.index, 'Reintentando…');
       } else if (evt.type === 'batch-done') {
         bar.classList.add(evt.failed === 0 ? 'ok' : 'err');
         label.textContent = `${evt.published} ${evt.published === 1 ? 'publicada' : 'publicadas'}, ${evt.failed} con error${evt.cancelled ? '. Tanda detenida' : ''}`;

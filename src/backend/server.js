@@ -1,5 +1,6 @@
 require('dotenv').config({ quiet: true, path: require('node:path').join(__dirname, '..', '..', '.env') });
 
+const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const express = require('express');
@@ -10,7 +11,6 @@ const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./servic
 const { checkAvailability } = require('./services/availability');
 const { pauseListing, deleteListing, mlCodeFromUrl } = require('../browser/listings');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
-const { notifySystem } = require('./notify');
 const registry = require('./registry');
 
 const auth = require('./auth');
@@ -226,6 +226,49 @@ async function resolveBatch(user, source, count, published) {
   return { ids: ids.slice(0, count), invalid, skipped, fromSearch: false };
 }
 
+app.post('/api/ml/batch/count', async (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
+  try {
+    const plan = await resolveBatch(user, req.body?.source, MAX_BATCH, published);
+    res.json({ count: plan.ids.length, skipped: plan.skipped.length });
+  } catch (err) {
+    res.json({ count: 0, error: err.message });
+  }
+});
+
+const DECISION_TIMEOUT_MS = 30 * 60 * 1000;
+const pendingDecisions = new Map();
+
+const normalizeAnswer = text => String(text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
+
+function waitForDecision(batchId, owner, choice) {
+  return new Promise(resolve => {
+    const finish = action => {
+      clearTimeout(timer);
+      pendingDecisions.delete(batchId);
+      resolve(action);
+    };
+    const timer = setTimeout(() => finish('stop'), DECISION_TIMEOUT_MS);
+    pendingDecisions.set(batchId, { owner, choice, finish });
+  });
+}
+
+app.post('/api/ml/batch/decision', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const pending = pendingDecisions.get(String(req.body?.batchId || ''));
+  if (!pending || pending.owner !== user) return res.status(404).json({ error: 'No hay una decisión pendiente' });
+  const action = ['continue', 'retry'].includes(req.body?.action) ? req.body.action : 'stop';
+  if (process.env.TRACE) console.log('[trace:server]', JSON.stringify({ type: 'decision-received', action, hasAnswer: !!req.body?.answer, wantsChoice: !!pending.choice }));
+  if (action === 'retry' && pending.choice && normalizeAnswer(req.body?.answer) !== normalizeAnswer(pending.choice.wanted)) {
+    return res.status(400).json({ error: `Escribe exactamente "${pending.choice.wanted}" para reintentar` });
+  }
+  pending.finish(action);
+  res.json({ ok: true, action });
+});
+
 app.post('/api/ml/batch', async (req, res) => {
   const user = auth.currentUser(req);
   const count = Math.min(MAX_BATCH, Math.max(1, Math.floor(Number(req.body?.count) || MAX_BATCH)));
@@ -237,49 +280,75 @@ app.post('/api/ml/batch', async (req, res) => {
   const userProfile = await auth.getUserProfile(user);
 
   await registry.exclusive(async () => {
-    const send = startStream(res);
-    let cancelled = false;
-    res.on('close', () => { cancelled = !res.writableFinished; });
-    send({ type: 'plan', ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
+    const rawSend = startStream(res);
+    const send = evt => {
+      if (process.env.TRACE) console.log('[trace:server]', JSON.stringify(evt));
+      rawSend(evt);
+    };
+    const batchId = crypto.randomUUID();
+    let cancelled = false, stopped = false;
+    res.on('close', () => {
+      cancelled = !res.writableFinished;
+      pendingDecisions.get(batchId)?.finish('stop');
+    });
+    send({ type: 'plan', batchId, ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
 
     const summary = { published: 0, failed: 0 };
-    for (const [index, id] of plan.ids.entries()) {
-      if (cancelled) break;
-      send({ type: 'item-start', index, id });
+    const attempt = async (index, id, resume) => {
       try {
         if (await registry.isPublishedByUser(id, user)) throw new Error('Ya publicada');
         const property = await scrapeProperty(`https://plusval.com.do/propiedad/${id}`);
         send({ type: 'item-info', index, id, title: property.title });
-        const result = await publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user));
-        if (result.published) {
-          try {
-            await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
-          } catch (err) {
-            // Stop the batch: continuing could publish again something whose record is unknown.
-            console.error(err);
-            notifySystem('ML Publisher: lote detenido', `Propiedad ${id} se publicó pero no se registró. Revisa Mercado Libre.`);
-            send({ type: 'item-done', index, id, status: 'failed', message: `Se publicó en Mercado Libre (${result.url}) pero no se pudo registrar. Lote detenido.` });
-            send({ type: 'batch-done', ...summary, failed: summary.failed + 1, cancelled: false, stoppedByRecordError: true });
-            res.end();
-            return;
-          }
-          summary.published++;
-          send({ type: 'item-done', index, id, status: 'published', url: result.url });
-        } else {
-          summary.failed++;
-          notifySystem('ML Publisher: fallo al publicar', `Propiedad ${id}: ${result.message}`);
-          send({ type: 'item-done', index, id, status: 'failed', message: result.message, choice: result.choice });
+        const result = await publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user), { resume });
+        if (!result.published) return { ok: false, message: result.message, choice: result.choice, resume: result.resume };
+        try {
+          await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
+        } catch (err) {
+          console.error(err);
+          return { recordError: true, url: result.url };
         }
+        return { ok: true, url: result.url };
       } catch (err) {
         console.error(err);
-        summary.failed++;
-        notifySystem('ML Publisher: fallo al publicar', `Propiedad ${id}: ${err.message}`);
-        send({ type: 'item-done', index, id, status: 'failed', message: err.message });
+        return { ok: false, message: err.message, resume: err.resume };
       }
+    };
+
+    for (const [index, id] of plan.ids.entries()) {
+      if (cancelled || stopped) break;
+      send({ type: 'item-start', index, id });
+      let resume = null;
+      while (true) {
+        const outcome = await attempt(index, id, resume);
+        if (outcome.recordError) {
+          // Stop the batch: continuing could publish again something whose record is unknown.
+          send({ type: 'item-done', index, id, status: 'failed', message: `Se publicó en Mercado Libre (${outcome.url}) pero no se pudo registrar. Lote detenido.` });
+          send({ type: 'batch-done', ...summary, failed: summary.failed + 1, cancelled: false, stoppedByRecordError: true });
+          res.end();
+          return;
+        }
+        if (outcome.ok) {
+          summary.published++;
+          send({ type: 'item-done', index, id, status: 'published', url: outcome.url });
+          break;
+        }
+        send({ type: 'item-done', index, id, status: 'failed', message: outcome.message, choice: outcome.choice });
+        send({ type: 'awaiting-decision', batchId, index, id, message: outcome.message, choice: outcome.choice });
+        const decision = await waitForDecision(batchId, user, outcome.choice);
+        if (decision === 'retry') {
+          resume = outcome.resume || null;
+          send({ type: 'retrying', index, id });
+          continue;
+        }
+        summary.failed++;
+        if (decision === 'stop') stopped = true;
+        break;
+      }
+      if (stopped) break;
       // A pause between listings looks less like a bot and gives Mercado Libre time to settle.
       if (index < plan.ids.length - 1 && !cancelled) await new Promise(r => setTimeout(r, PAUSE_BETWEEN_MS));
     }
-    send({ type: 'batch-done', ...summary, cancelled });
+    send({ type: 'batch-done', ...summary, cancelled: cancelled || stopped });
     res.end();
   });
 });

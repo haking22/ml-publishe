@@ -1,0 +1,35 @@
+const { test, describe } = require('node:test');
+const assert = require('node:assert/strict');
+const { chooseOption } = require('../src/browser/publisher');
+
+describe('Choosing a city or neighborhood in the missing-data dialog', () => {
+  test('an exact match wins', () => {
+    assert.equal(chooseOption(['Santiago Rodríguez', 'Santiago'], 'Santiago'), 'Santiago');
+  });
+
+  test('Plusval says Santiago and Mercado Libre lists the full name', () => {
+    assert.equal(chooseOption(['Santiago de los Caballeros'], 'Santiago'), 'Santiago de los Caballeros');
+  });
+
+  test('between several that start the same, the closest name wins', () => {
+    assert.equal(chooseOption(['Santiago Rodríguez', 'Santiago de los Caballeros'], 'Santiago'), 'Santiago Rodríguez');
+  });
+
+  test('accents and case do not matter', () => {
+    assert.equal(chooseOption(['Higüey', 'Salvaleón de Higüey'], 'higuey'), 'Higüey');
+  });
+
+  test('an option that merely contains the name is accepted when nothing starts with it', () => {
+    assert.equal(chooseOption(['Salvaleón de Higüey', 'Otro'], 'Higüey'), 'Salvaleón de Higüey');
+  });
+
+  test('a single unrelated option is taken, several unrelated ones are not', () => {
+    assert.equal(chooseOption(['Centro'], 'Canabacoa'), 'Centro');
+    assert.equal(chooseOption(['Centro', 'Los Jardines'], 'Canabacoa'), null);
+  });
+
+  test('nothing to choose from gives no answer', () => {
+    assert.equal(chooseOption([], 'Canabacoa'), null);
+    assert.equal(chooseOption(['Centro'], ''), null);
+  });
+});

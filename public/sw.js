@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ml-publisher-v1';
+const CACHE_NAME = 'ml-publisher-v2';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -47,21 +47,16 @@ self.addEventListener('fetch', event => {
     return;
   }
 
+  // Network first, so a new deploy reaches the user on the next load. The cache only answers when offline.
   event.respondWith(
-    caches.match(event.request).then(response => {
-      if (response) return response;
-
-      return fetch(event.request).then(response => {
-        if (!response || response.status !== 200) return response;
-
+    fetch(event.request).then(response => {
+      if (response && response.status === 200 && !response.redirected) {
         const cloned = response.clone();
         caches.open(CACHE_NAME).then(cache => cache.put(event.request, cloned));
-        return response;
-      }).catch(() => {
-        if (event.request.destination === 'document') {
-          return caches.match('/');
-        }
-      });
-    })
+      }
+      return response;
+    }).catch(() =>
+      caches.match(event.request).then(cached => cached || (event.request.destination === 'document' ? caches.match('/') : undefined))
+    )
   );
 });
