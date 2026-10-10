@@ -44,7 +44,7 @@
   <section id="single" role="tabpanel" aria-labelledby="tabOne">
   <form id="form" novalidate>
     <label for="url" class="sr-only">Link de la propiedad</label>
-    <input type="url" id="url" required autofocus placeholder="plusval.com.do/propiedad/… o link del CRM">
+    <input type="url" id="url" required autofocus placeholder="https://plusval.com.do/propiedad/…">
     <button type="submit" id="previewBtn" class="primary">Ver ficha</button>
   </form>
   <div id="result"></div>
@@ -53,7 +53,7 @@
   <section id="many" role="tabpanel" aria-labelledby="tabMany" hidden>
     <form class="batch" id="batchForm">
       <label for="batchSource">Links de propiedades o link de una búsqueda</label>
-      <textarea id="batchSource" required placeholder="Un link por línea, o un solo link de búsqueda como plusval.com.do/apartamentos/venta"></textarea>
+      <textarea id="batchSource" required placeholder="Un link por línea, o un solo link de búsqueda como https://plusval.com.do/apartamentos/venta"></textarea>
       <div class="batch-textarea-actions">
         <button type="button" id="batchPaste" title="Pegar desde portapapeles">Pegar</button>
         <button type="button" id="batchClear" title="Limpiar texto">Limpiar</button>
