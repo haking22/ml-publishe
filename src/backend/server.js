@@ -10,6 +10,7 @@ const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./servic
 const { checkAvailability } = require('./services/availability');
 const { pauseListing, deleteListing, mlCodeFromUrl } = require('../browser/listings');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
+const { notifySystem } = require('./notify');
 const registry = require('./registry');
 
 const auth = require('./auth');
@@ -256,6 +257,7 @@ app.post('/api/ml/batch', async (req, res) => {
           } catch (err) {
             // Stop the batch: continuing could publish again something whose record is unknown.
             console.error(err);
+            notifySystem('ML Publisher: lote detenido', `Propiedad ${id} se publicó pero no se registró. Revisa Mercado Libre.`);
             send({ type: 'item-done', index, id, status: 'failed', message: `Se publicó en Mercado Libre (${result.url}) pero no se pudo registrar. Lote detenido.` });
             send({ type: 'batch-done', ...summary, failed: summary.failed + 1, cancelled: false, stoppedByRecordError: true });
             res.end();
@@ -265,11 +267,13 @@ app.post('/api/ml/batch', async (req, res) => {
           send({ type: 'item-done', index, id, status: 'published', url: result.url });
         } else {
           summary.failed++;
+          notifySystem('ML Publisher: fallo al publicar', `Propiedad ${id}: ${result.message}`);
           send({ type: 'item-done', index, id, status: 'failed', message: result.message, choice: result.choice });
         }
       } catch (err) {
         console.error(err);
         summary.failed++;
+        notifySystem('ML Publisher: fallo al publicar', `Propiedad ${id}: ${err.message}`);
         send({ type: 'item-done', index, id, status: 'failed', message: err.message });
       }
       // A pause between listings looks less like a bot and gives Mercado Libre time to settle.
