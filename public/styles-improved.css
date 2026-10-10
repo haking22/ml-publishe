@@ -7,6 +7,7 @@
   --caoba: #1F1A17;
   --caoba-suave: #5C5049;
   --linea: #D9D2C5;
+  --control: #7A7065;
 
   /* Primary Action (Teal) */
   --mar: #0D6E6A;
@@ -36,6 +37,7 @@
     --caoba: #F3EDE6;
     --caoba-suave: #BBAEA3;
     --linea: #3A322C;
+    --control: #8F867C;
     --mar: #5FC2BB;
     --mar-bright: #86D8D1;
     --mar-light: #173B39;
@@ -190,9 +192,9 @@ input[type=url],
 input[type=number],
 textarea {
   font: inherit;
-  color: #111111;
-  background: #FFFFFF;
-  border: 1.5px solid var(--linea);
+  color: var(--caoba);
+  background: var(--papel);
+  border: 1.5px solid var(--control);
   border-radius: 10px;
   transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
@@ -1136,10 +1138,12 @@ footer a:hover {
 .modes button {
   flex: 1 1 0;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 8px 6px;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
+  word-break: normal;
   text-align: center;
+  font-size: 15px;
 }
 
 /* Acciones sobre anuncios de Mercado Libre: pausar y eliminar */

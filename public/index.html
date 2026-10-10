@@ -42,7 +42,7 @@
   </div>
 
   <section id="single" role="tabpanel" aria-labelledby="tabOne">
-  <form id="form">
+  <form id="form" novalidate>
     <label for="url" class="sr-only">Link de la propiedad</label>
     <input type="url" id="url" required autofocus placeholder="plusval.com.do/propiedad/… o link del CRM">
     <button type="submit" id="previewBtn" class="primary">Ver ficha</button>
@@ -326,7 +326,16 @@ async function preview() {
   }
 }
 
-$('#form').addEventListener('submit', e => { e.preventDefault(); preview(); });
+$('#form').addEventListener('submit', e => {
+  e.preventDefault();
+  const input = $('#url');
+  if (!input.checkValidity()) {
+    $('#result').replaceChildren(message('err', 'Pega el link completo, empezando por https://, por ejemplo https://plusval.com.do/propiedad/123'));
+    input.focus();
+    return;
+  }
+  preview();
+});
 $('#url').addEventListener('paste', () => setTimeout(preview, 0));
 $('#url').addEventListener('input', () => $('#previewBtn').classList.add('primary'));
 
