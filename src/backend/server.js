@@ -9,6 +9,7 @@ const { publishProperty } = require('../browser/publisher');
 const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./services/scraper');
 const { checkAvailability } = require('./services/availability');
 const { pauseListing, deleteListing, mlCodeFromUrl } = require('../browser/listings');
+const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
 const registry = require('./registry');
 
 const auth = require('./auth');
@@ -197,9 +198,15 @@ const MAX_BATCH = 50;
 const PAUSE_BETWEEN_MS = 1000;
 
 // Accepts either a list of property links (one per line) or a single plusval.com.do search URL.
-async function resolveBatch(source, count, published) {
+async function resolveBatch(user, source, count, published) {
   const lines = String(source || '').split(/\s+/).map(s => s.trim()).filter(Boolean);
-  if (!lines.length) throw new Error('Pega uno o más links de propiedades, o un link de búsqueda de Plusval');
+  if (!lines.length) throw new Error('Pega uno o más links de propiedades, un link de búsqueda de Plusval, o el listado del CRM');
+
+  if (lines.length === 1 && isCrmListUrl(lines[0])) {
+    const found = await listCrmPropertyIds(user, lines[0], count, published);
+    if (!found.length) throw new Error('No encontré propiedades nuevas en el CRM');
+    return { ids: found, invalid: [], skipped: [], fromSearch: true };
+  }
 
   const ids = [], invalid = [], skipped = [];
   for (const line of lines) {
@@ -223,7 +230,7 @@ app.post('/api/ml/batch', async (req, res) => {
   const count = Math.min(MAX_BATCH, Math.max(1, Math.floor(Number(req.body?.count) || MAX_BATCH)));
   await requireSession(user);
   const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
-  const plan = await resolveBatch(req.body?.source, count, published);
+  const plan = await resolveBatch(user, req.body?.source, count, published);
   if (!plan.ids.length) throw new Error('Todas esas propiedades ya están publicadas o no existen');
 
   const userProfile = await auth.getUserProfile(user);
