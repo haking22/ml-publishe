@@ -126,6 +126,11 @@ async function confirmTask(page, task, label) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
   await btn.waitFor({ timeout: 15000 });
   for (let i = 0; i < 20 && await btn.isDisabled(); i++) await page.waitForTimeout(500);
+  // Still locked: give Mercado Libre a few more seconds, then press it once more before reporting it to the user.
+  if (await btn.isDisabled()) {
+    await page.waitForTimeout(5000);
+    trace('confirm', task, 'continuar still DISABLED, retrying once');
+  }
   const disabled = await btn.isDisabled();
   trace('confirm', task, disabled ? 'continuar DISABLED' : 'continuar active, clicking', page.url().slice(0, 120));
   if (disabled) {
