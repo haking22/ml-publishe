@@ -330,8 +330,13 @@ async function fillLocation(page, property) {
     seen.push(...texts);
     const match = texts.findIndex(t => suggestionMatches(t, sector, city));
     if (match >= 0) {
+      // The list can re-render and close between reading it and clicking; fail fast and search again instead of waiting 30 s.
+      try {
+        await options.nth(match).click({ timeout: 5000 });
+      } catch {
+        continue;
+      }
       suggestion = texts[match];
-      await options.nth(match).click();
       break;
     }
   }
