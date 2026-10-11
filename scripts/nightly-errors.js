@@ -26,7 +26,8 @@ async function main() {
      FROM publish_errors WHERE status = 'abierto' ORDER BY occurred_at`
   );
 
-  const day = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const lines = [`# Errores de publicación, ${day}`, '', `Abiertos: ${rows.length}`, ''];
   if (!rows.length) {
     lines.push('No hay errores abiertos.');
