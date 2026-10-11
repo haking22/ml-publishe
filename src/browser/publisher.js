@@ -126,11 +126,6 @@ async function confirmTask(page, task, label) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
   await btn.waitFor({ timeout: 15000 });
   for (let i = 0; i < 20 && await btn.isDisabled(); i++) await page.waitForTimeout(500);
-  // Still locked: wait and check again, twice, before reporting it to the user.
-  for (let attempt = 1; attempt <= 2 && await btn.isDisabled(); attempt++) {
-    await page.waitForTimeout(5000);
-    trace('confirm', task, `continuar still DISABLED, retry ${attempt}/2`);
-  }
   const disabled = await btn.isDisabled();
   trace('confirm', task, disabled ? 'continuar DISABLED' : 'continuar active, clicking', page.url().slice(0, 120));
   if (disabled) {
@@ -247,10 +242,6 @@ async function fillMissingLocation(page, property) {
   }
   // The neighborhood list often unlocks a few seconds after the city is picked: give it time before asking the user.
   if (asked) await page.waitForTimeout(3000);
-  if (await isEmpty('#neighborhood-trigger')) {
-    asked = true;
-    if (!(await pickLoose(page, '#neighborhood-trigger', sector))) throw askUser('el barrio', sector);
-  }
   return asked;
 }
 
