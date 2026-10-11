@@ -58,7 +58,7 @@ async function openChrome(userId = 1, url = 'https://www.mercadolibre.com.do/') 
 
   for (let i = 0; i < 30; i++) {
     if (await isRunning(port)) return { alreadyOpen: false };
-    await new Promise(r => setTimeout(r, 500));
+    await new Promise(r => setTimeout(r, 200));
   }
   throw new Error('Chrome no respondió. Ciérralo si ya estaba abierto con este perfil y vuelve a intentar.');
 }

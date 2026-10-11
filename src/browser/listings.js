@@ -14,13 +14,13 @@ async function openAndSelect(page, code) {
   await search.waitFor({ timeout: 30000 });
   // Let the full list finish loading first; otherwise it can overwrite the search result.
   await page.waitForFunction(() => /\b\d[\d.,]*\s+publicaciones?\b/.test(document.body.innerText), null, { timeout: 30000 }).catch(() => {});
-  await page.waitForTimeout(1500);
+  await page.waitForTimeout(600);
   await search.click();
   await search.fill(code);
   await search.press('Enter');
   // Wait for the row (or an empty result) instead of a fixed pause; the list can be slow to load.
   await page.waitForFunction(code => document.body.innerText.includes(`#${code}`) || /\b0 publicaciones\b/.test(document.body.innerText), code, { timeout: 25000 }).catch(() => {});
-  await page.waitForTimeout(1000);
+  await page.waitForTimeout(400);
   if (/captcha/i.test(page.url())) return { error: 'Mercado Libre pidió un captcha. Resuélvelo en Chrome y vuelve a intentar.' };
 
   // The row is the closest ancestor of the listing link that holds exactly one checkbox.
@@ -47,7 +47,7 @@ async function readState(page, code) {
   const found = await openAndSelect(page, code);
   if (found.error) return { state: 'gone', error: found.error };
   await page.getByRole('button', { name: 'Expandir detalles de la propiedad' }).first().click().catch(() => {});
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(1000);
   const text = await page.evaluate(code => {
     const t = document.body.innerText.replace(/\s+/g, ' ');
     const i = t.indexOf(`#${code}`);
@@ -92,7 +92,7 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
     if (found.error) return { ok: false, message: found.error };
     const before = found.rowText;
     await found.box.check({ force: true });
-    await page.waitForTimeout(800);
+    await page.waitForTimeout(250);
     const button = await toolbarButton(page, buttonName);
     if (await button.isDisabled()) {
       await found.box.uncheck({ force: true }).catch(() => {});
@@ -107,7 +107,7 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
     if (step.dialog && !step.clicked) {
       return { ok: false, message: `Mercado Libre mostró un aviso que no pude confirmar: "${step.text}". Termínalo en Chrome.` };
     }
-    await page.waitForTimeout(4000);
+    await page.waitForTimeout(1500);
     // Trust the panel, not the click: read the state again and compare.
     const after = await readState(page, code);
     if (after.state !== expect) {

@@ -125,7 +125,7 @@ async function downloadPhotos(images) {
 async function confirmTask(page, task, label) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
   await btn.waitFor({ timeout: 15000 });
-  for (let i = 0; i < 20 && await btn.isDisabled(); i++) await page.waitForTimeout(500);
+  for (let i = 0; i < 20 && await btn.isDisabled(); i++) await page.waitForTimeout(250);
   const disabled = await btn.isDisabled();
   trace('confirm', task, disabled ? 'continuar DISABLED' : 'continuar active, clicking', page.url().slice(0, 120));
   if (disabled) {
@@ -135,7 +135,7 @@ async function confirmTask(page, task, label) {
     throw err;
   }
   await btn.click();
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(1000);
 }
 
 async function pickFromDialog(page, trigger, text) {
@@ -148,19 +148,19 @@ async function pickFromDialog(page, trigger, text) {
   await dialog.waitFor();
   const search = dialog.locator('input').first();
   if (await search.count()) await search.pressSequentially(text, { delay: 60 });
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(400);
   const match = dialog.getByText(text, { exact: true }).first();
   if (await match.count()) {
     await match.click();
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(600);
     return true;
   }
   if (await search.count()) await search.fill('');
-  await page.waitForTimeout(1000);
+  await page.waitForTimeout(400);
   const options = (await dialog.innerText()).split('\n').map(s => s.trim()).filter(s => s && s !== 'Buscar' && s !== 'No hay resultados');
   if (options.length === 1) {
     await dialog.getByText(options[0], { exact: true }).first().click();
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(600);
     return true;
   }
   await page.keyboard.press('Escape');
@@ -189,7 +189,7 @@ async function readDialogOptions(dialog) {
 // Like pickFromDialog, but the wanted text only has to name the option (Plusval says "Santiago", Mercado Libre lists "Santiago de los Caballeros").
 async function pickLoose(page, trigger, wanted) {
   const btn = page.locator(trigger);
-  for (let i = 0; i < 10 && await btn.isDisabled(); i++) await page.waitForTimeout(500);
+  for (let i = 0; i < 10 && await btn.isDisabled(); i++) await page.waitForTimeout(250);
   if (await btn.isDisabled()) {
     trace('field stays disabled', trigger, 'wanted', wanted);
     console.warn(`${trigger} sigue desactivado; Mercado Libre no deja elegir "${wanted}".`);
@@ -200,12 +200,12 @@ async function pickLoose(page, trigger, wanted) {
   await dialog.waitFor();
   const search = dialog.locator('input').first();
   if (await search.count()) await search.pressSequentially(wanted, { delay: 60 });
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(400);
   let options = await readDialogOptions(dialog);
   let pick = chooseOption(options, wanted);
   if (!pick && await search.count()) {
     await search.fill('');
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(400);
     options = await readDialogOptions(dialog);
     pick = chooseOption(options, wanted);
   }
@@ -216,7 +216,7 @@ async function pickLoose(page, trigger, wanted) {
     return false;
   }
   await dialog.getByText(pick, { exact: true }).first().click();
-  await page.waitForTimeout(1500);
+  await page.waitForTimeout(600);
   trace('picked', trigger, pick);
   return pick;
 }
@@ -241,34 +241,34 @@ async function fillMissingLocation(page, property) {
     if (!(await pickLoose(page, '#city-trigger', city))) throw askUser('la ciudad', city);
   }
   // The neighborhood list often unlocks a few seconds after the city is picked: give it time before asking the user.
-  if (asked) await page.waitForTimeout(3000);
+  if (asked) await page.waitForTimeout(1000);
   return asked;
 }
 
 async function startNewListing(page) {
   lastChoice = null;
   await page.goto('https://www.mercadolibre.com.do/syi/core/list', { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(4000);
+  await page.waitForTimeout(1500);
   const resume = page.getByText('Iniciar nueva publicación');
   if (await resume.count()) {
     await resume.click();
-    await page.waitForTimeout(3000);
+    await page.waitForTimeout(1000);
   }
   if (page.url().includes('/login')) throw new StopError('La sesión de Mercado Libre expiró. Vuelve a entrar en Chrome.');
   await page.getByText('Inmuebles', { exact: true }).first().click();
   await page.waitForURL(/publicar-inmueble/, { timeout: 20000 });
-  await page.waitForTimeout(2000);
+  await page.waitForTimeout(600);
 }
 
 async function chooseCategory(page, property) {
   const category = CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
   await page.getByText(category, { exact: true }).first().click();
-  await page.waitForTimeout(2000);
+  await page.waitForTimeout(600);
   await page.getByText(property.operation || 'Venta', { exact: true }).first().click();
-  await page.waitForTimeout(2000);
+  await page.waitForTimeout(600);
   await page.getByRole('button', { name: 'Confirmar' }).click();
   await page.waitForURL(/list-step-one/, { timeout: 20000 });
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(1000);
   return category;
 }
 
@@ -346,7 +346,7 @@ async function fillLocation(page, property) {
     if (seen.length) err.choice = { field: 'dirección', wanted: target, options: [...new Set(seen)] };
     throw err;
   }
-  await page.waitForTimeout(3000);
+  await page.waitForTimeout(1000);
   await inspector?.(page, 'Ubicación');
 
   const target = LOCATION_FOR_CITY[city];
@@ -383,7 +383,7 @@ async function waitForPhotosUploaded(page, timeoutMs = 120000) {
       return now;
     }
     last = now;
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(250);
   }
   trace('photos wait timed out', JSON.stringify(last));
   return last;
@@ -402,7 +402,7 @@ async function uploadPhotos(page, property) {
   const btn = page.locator('#task-footer__primary-button--picture_uploader_task');
   if (!(await btn.isDisabled())) {
     await btn.click();
-    await page.waitForTimeout(2500);
+    await page.waitForTimeout(1000);
   }
   return files.length;
 }
@@ -467,7 +467,7 @@ async function fillOptionalSpecs(page, P, property) {
       if (await option.count()) await option.click();
       else if (await loose.count()) await loose.click();
       else await page.keyboard.press('Escape');
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(200);
     } catch (err) {
       console.warn(`Campo opcional ${id} omitido: ${err.message.split('\n')[0]}`);
       await page.keyboard.press('Escape').catch(() => {});
@@ -503,14 +503,14 @@ async function fillSpecs(page, property) {
 async function goToPricing(page) {
   await page.getByText('Ir al siguiente paso').click();
   await page.waitForURL(/list-step-two/, { timeout: 20000 });
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(1000);
 }
 
 async function fillDescription(page, property) {
   const description = page.locator('#description_input');
   if (!(await description.isVisible().catch(() => false))) {
     await page.getByText('Descripción', { exact: true }).first().click();
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(600);
   }
   await inspector?.(page, 'Descripción');
   await description.fill(`${property.description}\n\nID: ${property.id}`);
@@ -535,7 +535,7 @@ async function fillPriceAndContact(page, property, phone) {
   const listId = await trigger.getAttribute('aria-controls');
   const symbol = property.currency === 'USD' ? 'US$' : '$';
   await page.locator(`[id="${listId}"] [role=option]`).filter({ hasText: new RegExp(`^\\s*${symbol.replace('$', '\\$')}\\s*$`) }).click();
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(250);
   const price = page.locator('input[aria-label="Precio"]');
   await price.click();
   await price.fill(String(Math.round(property.price || 0)));

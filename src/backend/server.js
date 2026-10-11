@@ -197,7 +197,7 @@ app.post('/api/ml/publish', async (req, res) => {
 });
 
 const MAX_BATCH = 50;
-const PAUSE_BETWEEN_MS = 1000;
+const PAUSE_BETWEEN_MS = 300;
 
 // Accepts either a list of property links (one per line) or a single plusval.com.do search URL.
 async function resolveBatch(user, source, count, published) {
@@ -374,7 +374,7 @@ app.post('/api/inventory/validate', async (req, res) => {
     if (check.available === false) unavailable++;
     if (check.available === null) unknown++;
     send({ type: 'item', index, id: String(row.property_id), title: row.title, mlUrl: row.ml_url, ...check });
-    if (index < inventory.length - 1) await new Promise(r => setTimeout(r, 1000));
+    if (index < inventory.length - 1) await new Promise(r => setTimeout(r, 300));
   }
   send({ type: 'done', total: inventory.length, unavailable, unknown, cancelled });
   res.end();
@@ -457,7 +457,7 @@ async function runScheduledValidation() {
     for (const row of due) {
       const check = await checkAvailability(row.property_id);
       await registry.markValidation(row.user_id, row.property_id, statusOf(check));
-      await new Promise(r => setTimeout(r, 1000));
+      await new Promise(r => setTimeout(r, 300));
     }
     if (due.length) console.log(`Validación programada: ${due.length} propiedades revisadas`);
   } catch (err) {

@@ -47,7 +47,7 @@ async function listCrmPropertyIds(userId, listUrl, needed, exclude = new Set()) 
           if (el.scrollHeight > el.clientHeight + 50 && /auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = el.scrollHeight;
         }
       });
-      await page.waitForTimeout(1500);
+      await page.waitForTimeout(600);
     }
     return found;
   } finally {
