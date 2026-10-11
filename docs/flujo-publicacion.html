@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flujo de publicación de un lote</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 24px; font-family: system-ui, sans-serif; background: #fff; color: #222; }
+  @media (prefers-color-scheme: dark) { body { background: #1d1d1b; color: #e8e6dc; } }
+  h1 { font-size: 20px; font-weight: 500; margin: 0 0 16px; }
+  svg { width: 100%; max-width: 900px; height: auto; display: block; margin: 0 auto; }
+</style>
+</head>
+<body>
+<h1>Flujo de publicación de un lote</h1>
+<svg viewBox="0 0 680 790" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>Flujo de publicación de un lote</title>
+<desc>Cada propiedad pasa por nueve etapas de Mercado Libre. Si la etapa de Ubicación falla, el lote se pausa y espera la decisión del usuario.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<g font-family="system-ui, sans-serif" text-anchor="middle" dominant-baseline="central">
+<g fill="#E8E6DC" stroke="#888780" stroke-width="0.5"><rect x="190" y="30" width="260" height="56" rx="8"/></g>
+<text x="320" y="50" font-size="15" font-weight="500" fill="#2C2C2A">Lote de propiedades</text><text x="320" y="70" font-size="12" fill="#5F5E5A">Lista del CRM o link</text>
+<line x1="320" y1="86" x2="320" y2="100" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="100" width="260" height="56" rx="8"/></g>
+<text x="320" y="120" font-size="15" font-weight="500" fill="#042C53">Scrapear Plusval</text><text x="320" y="140" font-size="12" fill="#185FA5">Datos, fotos e ID</text>
+<line x1="320" y1="156" x2="320" y2="170" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="170" width="260" height="56" rx="8"/></g>
+<text x="320" y="190" font-size="15" font-weight="500" fill="#042C53">Abrir formulario</text><text x="320" y="210" font-size="12" fill="#185FA5">Nueva publicación</text>
+<line x1="320" y1="226" x2="320" y2="240" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="240" width="260" height="56" rx="8"/></g>
+<text x="320" y="260" font-size="15" font-weight="500" fill="#042C53">Categoría</text><text x="320" y="280" font-size="12" fill="#185FA5">Inmuebles y venta</text>
+<line x1="320" y1="296" x2="320" y2="310" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#FAEEDA" stroke="#BA7517" stroke-width="0.5"><rect x="190" y="310" width="260" height="56" rx="8"/></g>
+<text x="320" y="330" font-size="15" font-weight="500" fill="#412402">Ubicación</text><text x="320" y="350" font-size="12" fill="#854F0B">Ciudad, Continuar</text>
+<line x1="320" y1="366" x2="320" y2="380" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="380" width="260" height="56" rx="8"/></g>
+<text x="320" y="400" font-size="15" font-weight="500" fill="#042C53">Fotos</text><text x="320" y="420" font-size="12" fill="#185FA5">Subir y esperar</text>
+<line x1="320" y1="436" x2="320" y2="450" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="450" width="260" height="56" rx="8"/></g>
+<text x="320" y="470" font-size="15" font-weight="500" fill="#042C53">Características</text><text x="320" y="490" font-size="12" fill="#185FA5">Datos de la propiedad</text>
+<line x1="320" y1="506" x2="320" y2="520" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="520" width="260" height="56" rx="8"/></g>
+<text x="320" y="540" font-size="15" font-weight="500" fill="#042C53">Título y descripción</text><text x="320" y="560" font-size="12" fill="#185FA5">Texto del anuncio</text>
+<line x1="320" y1="576" x2="320" y2="590" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"><rect x="190" y="590" width="260" height="56" rx="8"/></g>
+<text x="320" y="610" font-size="15" font-weight="500" fill="#042C53">Precio y contacto</text><text x="320" y="630" font-size="12" fill="#185FA5">Precio y teléfono</text>
+<line x1="320" y1="646" x2="320" y2="660" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"><rect x="190" y="660" width="260" height="56" rx="8"/></g>
+<text x="320" y="680" font-size="15" font-weight="500" fill="#04342C">Publicar y registrar</text><text x="320" y="700" font-size="12" fill="#0F6E56">Guarda en la base</text>
+<line x1="450" y1="338" x2="490" y2="338" stroke="#888780" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+<g fill="#FAEEDA" stroke="#BA7517" stroke-width="0.5"><rect x="490" y="310" width="150" height="56" rx="8"/></g>
+<text x="565" y="330" font-size="15" font-weight="500" fill="#412402">Pausa del lote</text><text x="565" y="350" font-size="12" fill="#854F0B">Espera tu decisión</text>
+<line x1="565" y1="366" x2="565" y2="400" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g fill="#EEEDFE" stroke="#534AB7" stroke-width="0.5"><rect x="490" y="400" width="150" height="56" rx="8"/></g>
+<text x="565" y="420" font-size="15" font-weight="500" fill="#26215C">Tu decisión</text><text x="565" y="440" font-size="12" fill="#3C3489">Continuar o reintentar</text>
+<line x1="490" y1="428" x2="450" y2="408" stroke="#888780" stroke-width="1.5" marker-end="url(#arrow)"/>
+<text x="320" y="750" font-size="12" fill="#5F5E5A">Al terminar, pasa a la siguiente propiedad del lote</text>
+</g>
+</svg>
+</body>
+</html>
