@@ -49,7 +49,13 @@ function readToken(token) {
 function getCookie(req, name) {
   const header = req.headers.cookie || '';
   const match = header.split(/;\s*/).find(c => c.startsWith(`${name}=`));
-  return match ? decodeURIComponent(match.slice(name.length + 1)) : null;
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match.slice(name.length + 1));
+  } catch {
+    // A malformed cookie (a stray %) means no session, not a crash.
+    return null;
+  }
 }
 
 function isHttps(req) {
@@ -64,9 +70,16 @@ function sessionCookie(req, value, maxAgeSeconds) {
 const currentUser = req => readToken(getCookie(req, COOKIE));
 
 const fails = new Map();
+// Forget lockouts that already ended, so made-up usernames cannot grow the map forever.
+function pruneFails() {
+  if (fails.size < 1000) return;
+  const now = Date.now();
+  for (const [key, entry] of fails) if (entry.until <= now) fails.delete(key);
+}
 
 async function login(req, username, password) {
   const key = String(username || '').toLowerCase();
+  pruneFails();
   const entry = fails.get(key);
 
   if (entry && entry.count >= MAX_FAILS && entry.until > Date.now()) {

@@ -20,7 +20,7 @@ function profileFor(userId) {
 
 async function isRunning(port = PORT) {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(3000) });
     return res.ok;
   } catch {
     return false;
@@ -65,9 +65,16 @@ async function openChrome(userId = 1, url = 'https://www.mercadolibre.com.do/') 
 
 async function connect(port = PORT) {
   if (!(await isRunning(port))) throw new Error('Primero abre Chrome desde la app e inicia sesión en Mercado Libre');
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-  const context = browser.contexts()[0];
-  return { browser, context };
+  // Chrome sometimes refuses a new CDP session for a moment (seen as "Browser context management is not supported"); try again before failing.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+      return { browser, context: browser.contexts()[0] };
+    } catch (err) {
+      if (attempt >= 3 || !/Browser context management is not supported/.test(err.message)) throw err;
+      await new Promise(r => setTimeout(r, 500 * attempt));
+    }
+  }
 }
 
 async function isLoggedIn(port = PORT) {

@@ -105,18 +105,25 @@ app.use(express.static(path.join(__dirname, '..', '..', 'public')));
 
 // Bump when the legal documents change so every user has to accept the new version.
 const LEGAL_VERSION = '1.0';
-const ACCEPTANCE_FILE = path.join(__dirname, '..', '..', 'data', 'legal-acceptance.json');
+const ACCEPTANCE_FILE = process.env.LEGAL_ACCEPTANCE_FILE || path.join(__dirname, '..', '..', 'data', 'legal-acceptance.json');
 
-async function readAcceptance() {
+async function readAcceptanceFile() {
   try {
-    return JSON.parse(await fs.readFile(ACCEPTANCE_FILE, 'utf8'));
+    const data = JSON.parse(await fs.readFile(ACCEPTANCE_FILE, 'utf8'));
+    // The first version kept one acceptance for everyone; it belonged to the original user (id 1).
+    return data && data.version ? { users: { 1: data } } : { users: data?.users || {} };
   } catch {
-    return null;
+    return { users: {} };
   }
 }
 
+// Each user accepts the legal documents for themselves.
+async function readAcceptance(user) {
+  return user ? (await readAcceptanceFile()).users[user] || null : null;
+}
+
 app.get('/api/legal', async (req, res) => {
-  const record = await readAcceptance();
+  const record = await readAcceptance(auth.currentUser(req));
   res.json({ version: LEGAL_VERSION, accepted: record?.version === LEGAL_VERSION, acceptedAt: record?.acceptedAt || null });
 });
 
@@ -130,13 +137,15 @@ app.post('/api/legal/accept', async (req, res) => {
     documents: ['/legal/terminos.html', '/legal/privacidad.html', '/legal/aviso.html'],
     userAgent: req.get('user-agent') || null
   };
+  const file = await readAcceptanceFile();
+  file.users[auth.currentUser(req)] = record;
   await fs.mkdir(path.dirname(ACCEPTANCE_FILE), { recursive: true });
-  await fs.writeFile(ACCEPTANCE_FILE, JSON.stringify(record, null, 2));
+  await fs.writeFile(ACCEPTANCE_FILE, JSON.stringify(file, null, 2));
   res.json({ accepted: true, acceptedAt: record.acceptedAt });
 });
 
 app.use(['/api/preview', '/api/chrome/open', '/api/ml', '/api/listings'], async (req, res, next) => {
-  const record = await readAcceptance();
+  const record = await readAcceptance(auth.currentUser(req));
   if (record?.version !== LEGAL_VERSION) {
     return res.status(403).json({ error: 'Acepta los Términos y condiciones y la Política de privacidad para usar la aplicación' });
   }
@@ -205,7 +214,8 @@ async function resolveBatch(user, source, count, published) {
   if (!lines.length) throw new Error('Pega uno o más links de propiedades, un link de búsqueda de Plusval, o el listado del CRM');
 
   if (lines.length === 1 && isCrmListUrl(lines[0])) {
-    const found = await listCrmPropertyIds(user, lines[0], count, published);
+    // Reading the CRM drives the same Chrome as publishing, so it waits its turn in the queue.
+    const found = await registry.exclusive(() => listCrmPropertyIds(user, lines[0], count, published));
     if (!found.length) throw new Error('No encontré propiedades nuevas en el CRM');
     return { ids: found, invalid: [], skipped: [], fromSearch: true };
   }
@@ -280,7 +290,8 @@ app.post('/api/ml/batch', async (req, res) => {
 
   const userProfile = await auth.getUserProfile(user);
 
-  await registry.exclusive(async () => {
+  // The batch itself does not hold the queue: each publication takes it, so a pending decision never blocks other actions.
+  await (async () => {
     const rawSend = startStream(res);
     const send = evt => {
       if (process.env.TRACE) console.log('[trace:server]', JSON.stringify(evt));
@@ -297,10 +308,10 @@ app.post('/api/ml/batch', async (req, res) => {
     const summary = { published: 0, failed: 0 };
     const attempt = async (index, id, resume) => {
       try {
-        if (await registry.isPublishedByUser(id, user)) throw new Error('Ya publicada');
+        if (await registry.isPublishedByUser(id, user)) return { skipped: true };
         const property = await scrapeProperty(`https://plusval.com.do/propiedad/${id}`);
         send({ type: 'item-info', index, id, title: property.title });
-        const result = await publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user), { resume });
+        const result = await registry.exclusive(() => publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user), { resume }));
         if (!result.published) return { ok: false, message: result.message, choice: result.choice, resume: result.resume };
         try {
           await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
@@ -328,6 +339,11 @@ app.post('/api/ml/batch', async (req, res) => {
           res.end();
           return;
         }
+        if (outcome.skipped) {
+          // Published by someone else between the plan and this attempt: nothing to fix, nothing to decide.
+          send({ type: 'item-done', index, id, status: 'skipped', message: 'Ya estaba publicada' });
+          break;
+        }
         if (outcome.ok) {
           summary.published++;
           send({ type: 'item-done', index, id, status: 'published', url: outcome.url });
@@ -335,7 +351,9 @@ app.post('/api/ml/batch', async (req, res) => {
           break;
         }
         send({ type: 'item-done', index, id, status: 'failed', message: outcome.message, choice: outcome.choice });
-        await recordError(user, batchId, id, null, outcome.message).catch(console.error);
+        await recordError(user, batchId, id, outcome.resume?.stage ?? null, outcome.message).catch(console.error);
+        // If the browser left while this item was failing, nobody can answer: stop instead of waiting for the 30-minute timeout.
+        if (cancelled) { summary.failed++; stopped = true; break; }
         send({ type: 'awaiting-decision', batchId, index, id, message: outcome.message, choice: outcome.choice });
         const decision = await waitForDecision(batchId, user, outcome.choice);
         if (decision === 'retry') {
@@ -353,7 +371,7 @@ app.post('/api/ml/batch', async (req, res) => {
     }
     send({ type: 'batch-done', ...summary, cancelled: cancelled || stopped });
     res.end();
-  });
+  })();
 });
 
 const statusOf = check => (check.available === true ? 'available' : check.available === false ? 'unavailable' : 'unknown');

@@ -1,0 +1,182 @@
+const { test, describe, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const os = require('node:os');
+const fsSync = require('node:fs');
+
+// The batch loop lives in server.js, so these tests run it for real and stub only what touches Chrome, Plusval and the database.
+const stub = (rel, exports) => {
+  const file = require.resolve(path.join('..', 'src', rel));
+  require.cache[file] = { id: file, filename: file, loaded: true, exports };
+};
+
+const state = {};
+let queue = Promise.resolve();
+const exclusive = fn => {
+  const run = queue.then(() => fn());
+  queue = run.catch(() => {});
+  return run;
+};
+
+let server, base;
+const legalFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-legal-')), 'legal.json');
+
+before(async () => {
+  stub('browser/chrome', { portFor: () => 9333, isLoggedIn: async () => true, isRunning: async () => true, openChrome: async () => {}, clearMercadoLibreCookies: async () => {} });
+  stub('browser/publisher', { publishProperty: (...args) => state.publish(...args) });
+  stub('backend/services/scraper', {
+    scrapeProperty: async url => ({ id: url.split('/').pop(), title: `Propiedad ${url.split('/').pop()}`, sourceUrl: url }),
+    extractPropertyId: line => line.match(/(\d+)\s*$/)[1],
+    listPropertyIds: async () => []
+  });
+  stub('backend/services/availability', { checkAvailability: async () => ({ available: true }) });
+  stub('browser/listings', { pauseListing: async () => {}, deleteListing: async () => {}, mlCodeFromUrl: () => null });
+  stub('browser/crm', { isCrmListUrl: () => false, listCrmPropertyIds: async () => [] });
+  stub('backend/registry', {
+    exclusive,
+    getUserInventory: async () => [],
+    isPublishedByUser: async id => state.alreadyPublished.has(String(id)),
+    markPublished: async () => {},
+    getDueForValidation: async () => []
+  });
+  stub('backend/publish-errors', {
+    recordError: async (...args) => { state.recorded.push(args); },
+    resolveErrors: async () => {}
+  });
+  stub('backend/auth', { currentUser: req => (req.headers['x-test-user'] === 'nobody' ? null : req.headers['x-test-user'] || '1'), getUserProfile: async () => ({}) });
+  // User 1 has accepted the legal documents; user 2 has not.
+  fsSync.writeFileSync(legalFile, JSON.stringify({ users: { 1: { version: '1.0', acceptedAt: new Date().toISOString() } } }));
+  process.env.LEGAL_ACCEPTANCE_FILE = legalFile;
+
+  const { app } = require('../src/backend/server');
+  server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(() => new Promise(resolve => server.close(resolve)));
+
+beforeEach(() => {
+  state.recorded = [];
+  state.alreadyPublished = new Set();
+  state.publish = async () => ({ published: true, url: 'https://ml.example/1' });
+});
+
+const post = (url, body, signal, user) => fetch(`${base}${url}`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', ...(user ? { 'x-test-user': user } : {}) },
+  body: JSON.stringify(body),
+  signal
+});
+
+// Reads the NDJSON stream, calling onEvent for each line. The handler may return a promise.
+async function readBatch(res, onEvent) {
+  const events = [];
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for await (const chunk of res.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line) continue;
+      const evt = JSON.parse(line);
+      events.push(evt);
+      await onEvent?.(evt);
+    }
+  }
+  return events;
+}
+
+describe('Batch flow', () => {
+  test('a failure records the stage it stopped at', async () => {
+    state.publish = async () => ({ published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f1' } });
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/111', count: 1 });
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
+    });
+    assert.equal(state.recorded.length, 1);
+    assert.equal(state.recorded[0][3], 'Ubicación');
+    const done = events.find(e => e.type === 'batch-done');
+    assert.equal(done.failed, 1);
+    assert.equal(done.published, 0);
+  });
+
+  test('a failure with no stage records null instead of breaking', async () => {
+    state.publish = async () => ({ published: false, message: 'Algo falló' });
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/112', count: 1 });
+    await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
+    });
+    assert.equal(state.recorded[0][3], null);
+  });
+
+  test('an item published meanwhile is skipped without asking the user', async () => {
+    state.alreadyPublished.add('113');
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/113', count: 1 });
+    const events = await readBatch(res);
+    const item = events.find(e => e.type === 'item-done');
+    assert.equal(item.status, 'skipped');
+    assert.equal(events.some(e => e.type === 'awaiting-decision'), false);
+    const done = events.find(e => e.type === 'batch-done');
+    assert.equal(done.published, 0);
+    assert.equal(done.failed, 0);
+    assert.equal(state.recorded.length, 0);
+  });
+
+  test('retry runs the same item again and publishes it', async () => {
+    let calls = 0;
+    state.publish = async () => (++calls === 1
+      ? { published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f2' } }
+      : { published: true, url: 'https://ml.example/2' });
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/114', count: 1 });
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry' });
+    });
+    assert.equal(calls, 2);
+    assert.equal(events.find(e => e.type === 'batch-done').published, 1);
+  });
+
+  test('closing the page while an item fails does not hold the lock for the decision timeout', async () => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    state.publish = async () => {
+      await gate;
+      return { published: false, stopped: true, message: 'Falló después de cerrar', resume: { stage: 'Fotos', task: 'picture_uploader_task', form: 'f3' } };
+    };
+    const controller = new AbortController();
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/115', count: 1 }, controller.signal);
+    const reader = readBatch(res).catch(() => {});
+    // Wait for the plan event to arrive, then leave while publishProperty is still running.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    controller.abort();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    release();
+    await reader;
+
+    // A second job on the global queue must not be left waiting behind a 30-minute decision.
+    const second = await Promise.race([
+      exclusive(async () => 'ran'),
+      new Promise(resolve => setTimeout(() => resolve('blocked'), 2000))
+    ]);
+    assert.equal(second, 'ran');
+    assert.equal(state.recorded.length, 1);
+    assert.equal(state.recorded[0][3], 'Fotos');
+  });
+});
+
+describe('Legal acceptance per user', () => {
+  test('a user who has not accepted cannot publish, even if another user accepted', async () => {
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/120', count: 1 }, undefined, '2');
+    assert.equal(res.status, 403);
+  });
+
+  test('accepting records it only for that user', async () => {
+    const res = await post('/api/legal/accept', { version: '1.0', accepted: true }, undefined, '3');
+    assert.equal(res.status, 200);
+    const saved = JSON.parse(fsSync.readFileSync(legalFile, 'utf8'));
+    assert.ok(saved.users[3]);
+    assert.ok(saved.users[1]);
+    assert.equal(saved.users[2], undefined);
+  });
+});

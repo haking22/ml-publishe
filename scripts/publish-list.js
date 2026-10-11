@@ -12,6 +12,9 @@ const { scrapeProperty, extractPropertyId } = require('../src/backend/services/s
 const registry = require('../src/backend/registry');
 const auth = require('../src/backend/auth');
 const db = require('../src/backend/db');
+const { recordError, resolveErrors } = require('../src/backend/publish-errors');
+// Errors from this script land in the same table as the app's batches, under this label.
+const BATCH_LABEL = 'publicar-lista';
 
 const args = process.argv.slice(2);
 const flag = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
@@ -67,6 +70,7 @@ async function main() {
       } else if (!result.published) {
         fails++;
         console.log(id, 'no publicada:', result.message);
+        await recordError(USER_ID, BATCH_LABEL, id, result.resume?.stage ?? null, result.message || 'No publicada').catch(e => console.log('No se pudo registrar el error:', e.message));
         if (/sesión/i.test(result.message || '')) { console.log('Sesión de Mercado Libre expiró. Detenido.'); break; }
       } else {
         try {
@@ -76,6 +80,7 @@ async function main() {
           console.log(id, 'PUBLICADA en ML pero NO registrada. Detenido:', recErr.message, result.url);
           break;
         }
+        await resolveErrors(USER_ID, id).catch(() => {});
         dropFromList(id);
         fails = 0;
         console.log(id, 'publicada', result.url);
@@ -83,6 +88,7 @@ async function main() {
     } catch (err) {
       fails++;
       console.log(id, 'error:', err.message.split('\n')[0]);
+      await recordError(USER_ID, BATCH_LABEL, id, err.resume?.stage ?? null, err.message.split('\n')[0]).catch(() => {});
       if (/Primero abre Chrome|sesión/i.test(err.message)) { console.log('Chrome o sesión no disponible. Detenido.'); break; }
     }
     if (fails >= MAX_FAILS_IN_A_ROW) { console.log(`${MAX_FAILS_IN_A_ROW} fallas seguidas. Detenido.`); break; }

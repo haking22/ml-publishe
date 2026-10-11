@@ -106,6 +106,7 @@ async function downloadPhotos(images) {
 
   const files = [];
   let total = 0;
+  const cleanup = () => fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   for (const [i, photo] of fetched.entries()) {
     if (!photo || total + photo.bytes.length > MAX_TOTAL_PHOTO_BYTES) continue;
     try {
@@ -119,6 +120,8 @@ async function downloadPhotos(images) {
       // A photo that cannot be written is skipped like one that failed to download.
     }
   }
+  // With no photo to upload, nothing will remove the folder later.
+  if (!files.length) await cleanup();
   return files;
 }
 
@@ -240,9 +243,20 @@ async function fillMissingLocation(page, property) {
     asked = true;
     if (!(await pickLoose(page, '#city-trigger', city))) throw askUser('la ciudad', city);
   }
-  // The neighborhood list often unlocks a few seconds after the city is picked: give it time before asking the user.
-  if (asked) await page.waitForTimeout(1000);
+  // The neighborhood only when Mercado Libre still blocks Continuar: if Continuar is already enabled, leave it empty.
+  if (await isEmpty('#neighborhood-trigger') && await continueBlocked(page, 'location_task')) {
+    asked = true;
+    if (!sector || !(await pickLoose(page, '#neighborhood-trigger', sector))) throw askUser('el barrio', sector || '(Plusval no da sector)');
+  }
   return asked;
+}
+
+// True when Continuar stays disabled after a short wait; fields such as the neighborhood list unlock a moment after the city.
+async function continueBlocked(page, task, patienceMs = 3000) {
+  const btn = page.locator(`#task-footer__primary-button--${task}`);
+  if (!(await btn.count())) return false;
+  for (let waited = 0; waited < patienceMs && await btn.isDisabled(); waited += 250) await page.waitForTimeout(250);
+  return btn.isDisabled();
 }
 
 async function startNewListing(page) {
@@ -579,11 +593,20 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   inspector = options.inspect || null;
   const phone = String(userProfile?.phone || process.env.SELLER_PHONE || '').replace(/\D/g, '');
   if (!phone) throw new Error('Agrega tu celular en tu perfil antes de publicar.');
+  // Without a price the listing would go up at $0: stop before opening any form.
+  if (!(Number(property.price) > 0)) {
+    return { published: false, stopped: true, steps: [], message: `Plusval no da precio para la propiedad ${property.id}. Agrégalo en Plusval; no se publica a $0.` };
+  }
 
   const { browser, context } = await connect(port);
   let page = options.resume ? findFormPage(context, options.resume.form) : null;
   const resumed = !!page;
   trace('start', JSON.stringify({ resume: options.resume || null, tabFound: resumed, openTabs: context.pages().length }));
+  // A retry of "Publicando" without its tab may have published already: starting a new form could list it twice.
+  if (options.resume?.stage === 'Publicando' && !page) {
+    await browser.close();
+    return { published: false, stopped: true, steps: [], resume: options.resume, message: 'No encuentro la pestaña de esta publicación. Revisa en Mercado Libre si ya se publicó: si está publicada, elige Continuar; si no, cierra su pestaña y vuelve a lanzarla.' };
+  }
   if (!page) {
     try {
       page = await context.newPage();
@@ -638,6 +661,12 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     return { published: true, steps, url: link };
   } catch (err) {
     await page.bringToFront().catch(() => {});
+    // The click on Publicar can succeed even when the confirmation page loads late: count it as published, never retry it.
+    if (currentStage === 'Publicando' && /congrats/.test(page.url())) {
+      const link = await page.locator('a', { hasText: 'Ver publicación' }).first().getAttribute('href').catch(() => null);
+      trace('published after late confirmation', page.url().slice(0, 120));
+      return { published: true, steps, url: link };
+    }
     const where = { stage: currentStage, task: err.task, form: formIdOf(page.url()) };
     trace('failure', JSON.stringify({ where, error: err.message.split('\n')[0], kind: err instanceof StopError ? 'StopError' : 'Error', stack: String(err.stack || '').split('\n').slice(1, 3).join(' <- ').trim() }));
     // A captcha makes every later step time out; say what really happened and leave the tab open.
@@ -655,4 +684,4 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
 }
 
-module.exports = { publishProperty, pendingTasks, formIdOf, chooseOption, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, MAX_PHOTO_SIDE };
+module.exports = { publishProperty, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, MAX_PHOTO_SIDE };

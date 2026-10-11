@@ -33,3 +33,35 @@ describe('Choosing a city or neighborhood in the missing-data dialog', () => {
     assert.equal(chooseOption(['Centro'], ''), null);
   });
 });
+
+const { continueBlocked } = require('../src/browser/publisher');
+
+// A page stub whose Continuar button turns enabled after `enableAfterMs` (never when null).
+function pageWithButton(enableAfterMs, present = true) {
+  let elapsed = 0;
+  return {
+    waitForTimeout: async ms => { elapsed += ms; },
+    locator: () => ({
+      count: async () => (present ? 1 : 0),
+      isDisabled: async () => enableAfterMs === null || elapsed < enableAfterMs
+    })
+  };
+}
+
+describe('Deciding whether the neighborhood is needed', () => {
+  test('Continuar already enabled: the neighborhood is left empty', async () => {
+    assert.equal(await continueBlocked(pageWithButton(0), 'location_task'), false);
+  });
+
+  test('Continuar that unlocks a moment after the city does not need the neighborhood', async () => {
+    assert.equal(await continueBlocked(pageWithButton(1000), 'location_task'), false);
+  });
+
+  test('Continuar that stays disabled needs the neighborhood', async () => {
+    assert.equal(await continueBlocked(pageWithButton(null), 'location_task'), true);
+  });
+
+  test('no Continuar on the page is not treated as blocked', async () => {
+    assert.equal(await continueBlocked(pageWithButton(null, false), 'location_task'), false);
+  });
+});

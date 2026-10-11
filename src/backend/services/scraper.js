@@ -6,6 +6,8 @@ const PROPERTY_TYPES = {
 };
 const OPERATIONS = { 1: 'Venta', 2: 'Alquiler' };
 const CURRENCIES = { 'US$': 'USD', 'RD$': 'DOP' };
+// A Plusval page that stops answering must not hold the publishing queue forever.
+const PLUSVAL_TIMEOUT_MS = 30000;
 
 // Accepts both public (plusval.com.do/propiedad/slug-46295) and CRM (crmv3.plusval.com.do/propiedades/46295) links.
 function extractPropertyId(url) {
@@ -69,9 +71,15 @@ async function scrapeProperty(url) {
   const id = extractPropertyId(url);
   const publicUrl = `https://plusval.com.do/propiedad/${id}`;
 
-  const res = await fetch(publicUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'follow' });
+  let res, html;
+  try {
+    res = await fetch(publicUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'follow', signal: AbortSignal.timeout(PLUSVAL_TIMEOUT_MS) });
+    if (res.ok) html = await res.text();
+  } catch (err) {
+    if (err.name === 'TimeoutError') throw new Error(`Plusval no respondió a tiempo con la propiedad ${id}. Vuelve a intentar.`);
+    throw err;
+  }
   if (!res.ok) throw new Error(`No encontramos la propiedad ${id} en Plusval. Revisa el link.`);
-  const html = await res.text();
   const $ = cheerio.load(html);
 
   const title = $('h1').first().text().trim();
@@ -135,9 +143,16 @@ async function listPropertyIds(searchUrl, needed, exclude = new Set()) {
   const seen = new Set();
   for (let page = 1; page <= 25 && found.length < needed; page++) {
     base.searchParams.set('page', String(page));
-    const res = await fetch(base, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-    if (!res.ok) break;
-    const ids = [...(await res.text()).matchAll(/href="(?:https:\/\/plusval\.com\.do)?\/propiedad\/(?:[a-z0-9-]*-)?(\d+)"/g)].map(m => m[1]);
+    let text;
+    try {
+      const res = await fetch(base, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(PLUSVAL_TIMEOUT_MS) });
+      if (!res.ok) break;
+      text = await res.text();
+    } catch (err) {
+      if (err.name === 'TimeoutError') throw new Error('La búsqueda de Plusval no respondió a tiempo. Vuelve a intentar.');
+      throw err;
+    }
+    const ids = [...text.matchAll(/href="(?:https:\/\/plusval\.com\.do)?\/propiedad\/(?:[a-z0-9-]*-)?(\d+)"/g)].map(m => m[1]);
     const fresh = ids.filter(id => !seen.has(id));
     if (fresh.length === 0) break;
     for (const id of fresh) {

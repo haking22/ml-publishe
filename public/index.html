@@ -696,6 +696,9 @@ $('#batchForm').addEventListener('submit', async e => {
         if (evt.status === 'published') {
           row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
           row.state.className = 'state ok';
+        } else if (evt.status === 'skipped') {
+          row.state.textContent = evt.message || 'Omitida';
+          row.state.className = 'state';
         } else {
           setState(evt.index, 'Error', 'err');
           errors.push({ name: rows[evt.index].name.textContent, message: evt.message });
