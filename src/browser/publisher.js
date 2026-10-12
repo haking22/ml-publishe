@@ -251,6 +251,23 @@ async function fillMissingLocation(page, property) {
   return asked;
 }
 
+// After the photos are in, Ubicación's Confirmar usually unlocks; it can take a click for the
+// "Necesitamos un dato más" dialog and another for the section. Returns false when it stays locked.
+async function confirmLockedLocation(page) {
+  const btn = page.locator('#task-footer__primary-button--location_task');
+  for (let click = 0; click < 2; click++) {
+    if (!(await btn.count())) return true;
+    for (let waited = 0; waited < 10000 && await btn.isDisabled(); waited += 500) await page.waitForTimeout(500);
+    if (await btn.isDisabled()) {
+      trace('location still locked after photos', click);
+      return click > 0;
+    }
+    await btn.click();
+    await page.waitForTimeout(1500);
+  }
+  return true;
+}
+
 // True when Continuar stays disabled after a short wait; fields such as the neighborhood list unlock a moment after the city.
 async function continueBlocked(page, task, patienceMs = 3000) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
@@ -621,10 +638,25 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     currentStage = name;
     onProgress({ stage: name, index: STAGES.indexOf(name), total: STAGES.length });
   };
+  // Mercado Libre sometimes keeps Ubicación locked (empty, disabled Barrio) until the photos are in.
+  // Hold that error, upload the photos, and only then try Ubicación again.
+  let lockedLocation = null;
   const runners = {
     'Categoría': async () => steps.push(`Categoría: ${await chooseCategory(page, property)} > ${property.operation || 'Venta'}`),
-    'Ubicación': async () => steps.push(`Ubicación: ${await fillLocation(page, property)}`),
-    'Fotos': async () => steps.push(`Fotos: ${await uploadPhotos(page, property)}`),
+    'Ubicación': async () => {
+      try {
+        steps.push(`Ubicación: ${await fillLocation(page, property)}`);
+      } catch (err) {
+        if (!(err instanceof StopError) || err.task !== 'location_task') throw err;
+        trace('location locked, uploading photos first');
+        lockedLocation = err;
+      }
+    },
+    'Fotos': async () => {
+      steps.push(`Fotos: ${await uploadPhotos(page, property)}`);
+      // Still locked after the photos: keep going; the final Publicar tells whether Mercado Libre accepts it.
+      if (lockedLocation) steps.push(await confirmLockedLocation(page) ? 'Ubicación (después de las fotos)' : 'Ubicación sin confirmar');
+    },
     'Características': async () => { await fillSpecs(page, property); steps.push('Características'); },
     'Título y descripción': async () => { await fillText(page, property); steps.push('Título y descripción'); },
     'Precio y contacto': async () => { await fillPriceAndContact(page, property, phone); steps.push('Precio y contacto'); }
