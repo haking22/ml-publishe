@@ -1,0 +1,32 @@
+{
+  "name": "ml-publisher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Publica propiedades de Plusval en Mercado Libre República Dominicana",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "node --watch-path=src src/backend/server.js",
+    "start": "node src/backend/server.js",
+    "migrate": "node scripts/db/migrate.js",
+    "test": "node --test --test-concurrency=1 tests/",
+    "set-user-password": "node scripts/db/set-user-password.js",
+    "add-user": "node scripts/db/add-user.js",
+    "publicar-lista": "node scripts/publish-list.js",
+    "copiar-db": "node scripts/db/copy-to.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "dotenv": "^18.0.5",
+    "express": "^5.2.1",
+    "http-proxy": "^1.18.1",
+    "pg": "^8.11.0",
+    "playwright": "^1.63.0",
+    "sharp": "^0.35.5"
+  },
+  "devDependencies": {
+    "embedded-postgres": "^18.4.0-beta.17"
+  }
+}
