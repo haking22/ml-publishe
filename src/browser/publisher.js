@@ -239,6 +239,11 @@ async function fillMissingLocation(page, property) {
     return err;
   };
   let asked = false;
+  // The state comes first: with Estado empty, Mercado Libre keeps Ciudad and Barrio locked.
+  if (await isEmpty('#state-trigger')) {
+    asked = true;
+    if (!(await pickLoose(page, '#state-trigger', city))) throw askUser('el estado', city);
+  }
   if (await isEmpty('#city-trigger')) {
     asked = true;
     if (!(await pickLoose(page, '#city-trigger', city))) throw askUser('la ciudad', city);

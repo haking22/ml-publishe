@@ -37,7 +37,7 @@
 
   <div class="modes" role="tablist" aria-label="Modo de publicación">
     <button type="button" role="tab" id="tabOne" aria-selected="true" aria-controls="single">Una propiedad</button>
-    <button type="button" role="tab" id="tabMany" aria-selected="false" aria-controls="many">Varias propiedades</button>
+    <button type="button" role="tab" id="tabMany" aria-selected="false" aria-controls="many">Validar el CRM</button>
     <button type="button" role="tab" id="tabInventory" aria-selected="false" aria-controls="inventory">Inventario</button>
   </div>
 
@@ -52,22 +52,15 @@
 
   <section id="many" role="tabpanel" aria-labelledby="tabMany" hidden>
     <form class="batch" id="batchForm">
-      <label for="batchSource">Links de propiedades o link de una búsqueda</label>
-      <textarea id="batchSource" required placeholder="Un link por línea, o un solo link de búsqueda como https://plusval.com.do/apartamentos/venta, o el listado del CRM como https://crmv3.plusval.com.do/propiedades"></textarea>
-      <div class="batch-textarea-actions">
-        <button type="button" id="batchPaste" title="Pegar desde portapapeles">Pegar</button>
-        <button type="button" id="batchClear" title="Limpiar texto">Limpiar</button>
-      </div>
-      <p class="hint">Las propiedades que ya publicaste se saltan. Con un link de búsqueda tomo las primeras que aún no estén publicadas.</p>
+      <textarea id="batchSource" hidden></textarea>
+      <input type="hidden" id="batchCount" value="1">
+      <button type="submit" id="batchBtn" hidden>Publicar</button>
       <p class="hint" id="batchFound" aria-live="polite"></p>
       <div class="batch-row">
-        <div class="count">
-          <label for="batchCount">Cantidad</label>
-          <input type="number" id="batchCount" min="1" max="50" value="5" required inputmode="numeric">
-        </div>
-        <button type="submit" class="primary" id="batchBtn">Publicar 5 propiedades</button>
+        <button type="button" id="batchCrmMissing" title="Muestra las propiedades del CRM que aún no están en Mercado Libre">Ver lo que falta del CRM</button>
       </div>
     </form>
+    <div id="crmPreview"></div>
     <div id="batchResult"></div>
   </section>
 
@@ -93,7 +86,7 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 
-// True while a batch is publishing, so leaving the "Varias propiedades" tab can say so.
+// True while a batch is publishing, so leaving the "Validar el CRM" tab can say so.
 let batchActive = false;
 
 async function api(path, body) {
@@ -344,7 +337,7 @@ function selectMode(mode) {
   const isSingle = mode === 'single';
   const isMany = mode === 'many';
   const isInventory = mode === 'inventory';
-  if (batchActive && !isMany) showToast('La publicación sigue en curso. Vuelve a "Varias propiedades" para ver su progreso.');
+  if (batchActive && !isMany) showToast('La publicación sigue en curso. Vuelve a "Validar el CRM" para ver su progreso.');
   $('#tabOne').setAttribute('aria-selected', String(isSingle));
   $('#tabMany').setAttribute('aria-selected', String(isMany));
   $('#tabInventory').setAttribute('aria-selected', String(isInventory));
@@ -352,8 +345,7 @@ function selectMode(mode) {
   $('#many').hidden = !isMany;
   $('#inventory').hidden = !isInventory;
   if (isInventory) loadInventory();
-  else if (isMany) $('#batchSource').focus();
-  else $('#url').focus();
+  else if (!isMany) $('#url').focus();
 }
 $('#tabOne').onclick = () => selectMode('single');
 $('#tabMany').onclick = () => selectMode('many');
@@ -500,55 +492,51 @@ async function loadInventory(extra = []) {
 }
 
 const countLabel = n => `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}`;
-$('#batchCount').addEventListener('input', () => {
-  const n = Math.max(1, Math.min(50, Number($('#batchCount').value) || 1));
-  $('#batchBtn').textContent = countLabel(n);
-});
-
-let countTimer = null, countSeq = 0;
-$('#batchSource').addEventListener('input', () => {
-  clearTimeout(countTimer);
-  const seq = ++countSeq;
-  const found = $('#batchFound');
-  const source = $('#batchSource').value.trim();
-  if (!source) { found.textContent = ''; return; }
-  countTimer = setTimeout(async () => {
-    found.textContent = 'Contando propiedades en la lista…';
-    const data = await api('/api/ml/batch/count', { source }).catch(err => ({ count: 0, error: err.message }));
-    if (seq !== countSeq) return;
-    const n = Math.max(1, Math.min(50, data.count || 0));
-    if (data.count) {
-      $('#batchCount').value = n;
-      $('#batchBtn').textContent = countLabel(n);
-      found.textContent = `Encontré ${data.count} ${data.count === 1 ? 'propiedad nueva' : 'propiedades nuevas'} en la lista.`;
-    } else {
-      found.textContent = data.error || 'No encontré propiedades nuevas en esa lista.';
-    }
-  }, 900);
-});
-
-$('#batchPaste').addEventListener('click', async e => {
-  e.preventDefault();
-  try {
-    const text = await navigator.clipboard.readText();
-    $('#batchSource').value = text;
-    $('#batchSource').focus();
-  } catch (err) {
-    alert('No se pudo leer el portapapeles. Copia y pega manualmente.');
-  }
-});
-
-$('#batchClear').addEventListener('click', e => {
-  e.preventDefault();
-  if (confirm('¿Borrar los links de la lista? Esta acción no se puede deshacer.')) {
-    $('#batchSource').value = '';
-    $('#batchSource').focus();
-  }
-});
-
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
+
+// Lists the CRM properties missing in Mercado Libre; nothing is published until the user confirms the list.
+$('#batchCrmMissing').addEventListener('click', async () => {
+  const found = $('#batchFound');
+  const preview = $('#crmPreview');
+  preview.replaceChildren();
+  found.textContent = 'Buscando propiedades del CRM que faltan…';
+  const crm = 'https://crmv3.plusval.com.do/propiedades';
+  const data = await api('/api/ml/batch/count', { source: crm }).catch(err => ({ count: 0, error: err.message }));
+  if (!data.count || !data.ids?.length) {
+    found.textContent = data.error || 'Todas las propiedades del CRM ya están publicadas.';
+    return;
+  }
+  found.textContent = `Faltan ${data.ids.length} ${data.ids.length === 1 ? 'propiedad' : 'propiedades'} del CRM en Mercado Libre. Elige cuántas publicar:`;
+  const ids = data.ids;
+  const qty = el('input', { type: 'number', min: 1, max: ids.length, value: 1, inputMode: 'numeric', ariaLabel: 'Cantidad a publicar' });
+  const publishBtn = el('button', { type: 'button', className: 'primary' });
+  const updateLabel = () => {
+    const n = Math.max(1, Math.min(ids.length, Number(qty.value) || 1));
+    publishBtn.textContent = `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}`;
+    return n;
+  };
+  qty.addEventListener('input', updateLabel);
+  updateLabel();
+  // Publishes only the first N listed IDs, not a new read of the CRM. Only this button starts the batch.
+  publishBtn.onclick = () => {
+    const n = updateLabel();
+    const chosen = ids.slice(0, n);
+    $('#batchSource').value = chosen.map(id => `https://plusval.com.do/propiedad/${id}`).join('\n');
+    $('#batchCount').value = chosen.length;
+    $('#batchBtn').textContent = countLabel(chosen.length);
+    preview.replaceChildren();
+    found.textContent = '';
+    $('#batchForm').requestSubmit();
+  };
+  const cancelBtn = el('button', { type: 'button', textContent: 'Cancelar' });
+  cancelBtn.onclick = () => { preview.replaceChildren(); found.textContent = ''; };
+  preview.replaceChildren(
+    el('ul', { className: 'items' }, ...ids.map(id => el('li', { textContent: `Propiedad ${id}` }))),
+    el('div', { className: 'batch-controls' }, el('label', {}, 'Cantidad ', qty), publishBtn, cancelBtn)
+  );
+});
 
 $('#batchForm').addEventListener('submit', async e => {
   e.preventDefault();

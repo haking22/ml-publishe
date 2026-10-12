@@ -243,7 +243,7 @@ app.post('/api/ml/batch/count', async (req, res) => {
   const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
   try {
     const plan = await resolveBatch(user, req.body?.source, MAX_BATCH, published);
-    res.json({ count: plan.ids.length, skipped: plan.skipped.length });
+    res.json({ count: plan.ids.length, skipped: plan.skipped.length, ids: plan.ids });
   } catch (err) {
     res.json({ count: 0, error: err.message });
   }

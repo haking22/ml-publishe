@@ -21,10 +21,14 @@ async function listCrmPropertyIds(userId, listUrl, needed, exclude = new Set()) 
   if (!(await isRunning(port))) throw new Error('Abre Chrome desde la app e inicia sesión en el CRM primero');
 
   const { browser, context } = await connect(port);
-  const page = await context.newPage();
+  // Reads the CRM list the user already has open, without reloading it; opens one only when none is open.
+  const openList = context.pages().find(p => isCrmListUrl(p.url()));
+  const page = openList || await context.newPage();
   try {
-    await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForFunction(() => /ID:\s*\d+/.test(document.body.innerText), null, { timeout: 30000 }).catch(() => {});
+    if (!openList) {
+      await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForFunction(() => /ID:\s*\d+/.test(document.body.innerText), null, { timeout: 30000 }).catch(() => {});
+    }
 
     const found = [], seen = new Set();
     let idle = 0;
@@ -51,7 +55,8 @@ async function listCrmPropertyIds(userId, listUrl, needed, exclude = new Set()) 
     }
     return found;
   } finally {
-    await page.close().catch(() => {});
+    // The user's own CRM tab stays open.
+    if (!openList) await page.close().catch(() => {});
     // Disconnects Playwright only; the user's Chrome window stays open.
     await browser.close();
   }
