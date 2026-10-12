@@ -9,7 +9,8 @@ const chrome = require('../browser/chrome');
 const { publishProperty } = require('../browser/publisher');
 const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./services/scraper');
 const { checkAvailability } = require('./services/availability');
-const { pauseListing, deleteListing, mlCodeFromUrl } = require('../browser/listings');
+const { pauseListing, deleteListing, mlCodeFromUrl, readActiveListings, readListingDescription, openListingSession } = require('../browser/listings');
+const { syncInventory } = require('./services/ml-sync');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
 const registry = require('./registry');
 const { recordError, resolveErrors } = require('./publish-errors');
@@ -251,6 +252,17 @@ app.post('/api/ml/batch/count', async (req, res) => {
 
 const DECISION_TIMEOUT_MS = 30 * 60 * 1000;
 const pendingDecisions = new Map();
+// Running batches by id, so Detener can stop one explicitly instead of relying on the connection closing.
+const activeBatches = new Map();
+
+app.post('/api/ml/batch/stop', (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const batch = activeBatches.get(String(req.body?.batchId || ''));
+  if (!batch || batch.owner !== user) return res.status(404).json({ error: 'No hay un lote activo con ese id' });
+  batch.stop();
+  res.json({ ok: true });
+});
 
 const normalizeAnswer = text => String(text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
 
@@ -281,6 +293,9 @@ app.post('/api/ml/batch/decision', (req, res) => {
 });
 
 app.post('/api/ml/batch', async (req, res) => {
+  // Listens from the start: a Detener pressed before the plan event closes the connection during the awaits below.
+  let closedEarly = false;
+  res.on('close', () => { closedEarly = !res.writableFinished; });
   const user = auth.currentUser(req);
   const count = Math.min(MAX_BATCH, Math.max(1, Math.floor(Number(req.body?.count) || MAX_BATCH)));
   await requireSession(user);
@@ -298,9 +313,14 @@ app.post('/api/ml/batch', async (req, res) => {
       rawSend(evt);
     };
     const batchId = crypto.randomUUID();
-    let cancelled = false, stopped = false;
+    let cancelled = closedEarly, stopped = false;
+    activeBatches.set(batchId, {
+      owner: user,
+      stop: () => { stopped = true; pendingDecisions.get(batchId)?.finish('stop'); }
+    });
     res.on('close', () => {
       cancelled = !res.writableFinished;
+      activeBatches.delete(batchId);
       pendingDecisions.get(batchId)?.finish('stop');
     });
     send({ type: 'plan', batchId, ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
@@ -311,7 +331,9 @@ app.post('/api/ml/batch', async (req, res) => {
         if (await registry.isPublishedByUser(id, user)) return { skipped: true };
         const property = await scrapeProperty(`https://plusval.com.do/propiedad/${id}`);
         send({ type: 'item-info', index, id, title: property.title });
-        const result = await registry.exclusive(() => publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user), { resume }));
+        // Check again once the queue is ours: a stop pressed while waiting (scrape, another user's run) must not publish.
+        const result = await registry.exclusive(() => (stopped || cancelled) ? { published: false, haltedBeforePublish: true } : publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user), { resume }));
+        if (result.haltedBeforePublish) return { haltedBeforePublish: true };
         if (!result.published) return { ok: false, message: result.message, choice: result.choice, resume: result.resume };
         try {
           await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
@@ -331,7 +353,14 @@ app.post('/api/ml/batch', async (req, res) => {
       send({ type: 'item-start', index, id });
       let resume = null;
       while (true) {
+        // Re-check before every attempt, including retries, so a stop never starts one more publication.
+        if (cancelled || stopped) break;
         const outcome = await attempt(index, id, resume);
+        if (outcome.haltedBeforePublish) {
+          send({ type: 'item-done', index, id, status: 'skipped', message: 'Detenido antes de publicar' });
+          stopped = true;
+          break;
+        }
         if (outcome.recordError) {
           // Stop the batch: continuing could publish again something whose record is unknown.
           send({ type: 'item-done', index, id, status: 'failed', message: `Se publicó en Mercado Libre (${outcome.url}) pero no se pudo registrar. Lote detenido.` });
@@ -396,6 +425,89 @@ app.post('/api/inventory/validate', async (req, res) => {
   }
   send({ type: 'done', total: inventory.length, unavailable, unknown, cancelled });
   res.end();
+});
+
+// Reads the user's active Mercado Libre listings and compares them with the inventory (read-only on Mercado Libre).
+// With apply false it only reports what is missing; the inventory is changed only through /api/inventory/sync/add.
+app.post('/api/inventory/sync', async (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  await requireSession(user);
+  const send = startStream(res);
+  const syncId = crypto.randomUUID();
+  let stopped = false;
+  activeBatches.set(syncId, { owner: user, stop: () => { stopped = true; } });
+  res.on('close', () => {
+    if (!res.writableFinished) stopped = true;
+    activeBatches.delete(syncId);
+  });
+  send({ type: 'start', batchId: syncId });
+  try {
+    // Shares the Chrome queue, so it never overlaps a publication.
+    await registry.exclusive(async () => {
+      const session = await openListingSession(chrome.portFor(user));
+      try {
+        const shouldStop = () => stopped;
+        const onCaptcha = e => send({ type: 'captcha', ...e });
+        send({ type: 'phase', phase: 'leyendo' });
+        const { listings } = await readActiveListings(session, { onPage: e => send({ type: 'page', ...e }), onCaptcha, shouldStop });
+        if (stopped) { send({ type: 'done', result: { detenido: true, leidos: listings.length } }); return; }
+        const inventoryRows = await registry.getInventoryForSync(user);
+        send({ type: 'phase', phase: 'comparando', total: listings.length });
+        const result = await syncInventory({
+          listings, inventoryRows, apply: false, shouldStop,
+          fetchDescription: l => readListingDescription(session, l, { onCaptcha, shouldStop }),
+          checkAvailability,
+          insertIfMissing: async () => false,
+          onProgress: e => send({ type: 'progress', ...e })
+        });
+        send({ type: 'done', result });
+      } finally {
+        await session.close();
+      }
+    });
+  } catch (err) {
+    console.error(err);
+    send(err.stopped ? { type: 'done', result: { detenido: true } } : { type: 'error', message: err.message });
+  }
+  res.end();
+});
+
+// Pauses a Mercado Libre listing whose property Plusval no longer lists. Plusval is checked again right now,
+// and only a confirmed "not available" is paused: an unknown result never touches the listing.
+app.post('/api/inventory/sync/pause', async (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const id = String(req.body?.id || '');
+  const code = String(req.body?.code || '');
+  if (!/^\d{3,}$/.test(id) || !/^\d{6,}$/.test(code)) return res.status(400).json({ error: 'Datos inválidos' });
+  const check = await checkAvailability(id);
+  if (check.available !== false) {
+    return res.status(409).json({ error: check.available === true ? 'La propiedad sigue disponible en Plusval: no se toca el anuncio' : 'No se pudo comprobar en Plusval: no se toca el anuncio' });
+  }
+  await requireSession(user);
+  const result = await registry.exclusive(() => pauseListing(code, { port: chrome.portFor(user) }));
+  // "error" is the field the page shows for any failed request.
+  res.status(result.ok ? 200 : 502).json({ ok: result.ok, message: result.message, error: result.ok ? undefined : result.message });
+});
+
+// Adds the properties the sync found. Insert-only and always for the session's own user.
+app.post('/api/inventory/sync/add', async (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows.slice(0, 500) : [];
+  const added = [], skipped = [], invalid = [];
+  for (const r of rows) {
+    const id = String(r?.id || '');
+    const code = mlCodeFromUrl(r?.url);
+    if (!/^\d{3,}$/.test(id) || !code || !/^https:\/\/[\w.-]*mercadolibre\.com\.do\//.test(String(r.url))) { invalid.push(id || '?'); continue; }
+    const inserted = await registry.insertIfMissing(user, {
+      property_id: id, title: String(r.title || '').slice(0, 250), source_url: `https://plusval.com.do/propiedad/${id}`,
+      ml_url: String(r.url), ml_item_id: code
+    });
+    (inserted ? added : skipped).push(id);
+  }
+  res.json({ added, skipped, invalid });
 });
 
 // Pause and delete only act on a property Plusval no longer lists, checked again right now.

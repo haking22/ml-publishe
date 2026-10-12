@@ -58,9 +58,11 @@
       <p class="hint" id="batchFound" aria-live="polite"></p>
       <div class="batch-row">
         <button type="button" id="batchCrmMissing" title="Muestra las propiedades del CRM que aún no están en Mercado Libre">Ver lo que falta del CRM</button>
+        <button type="button" id="syncMl" title="Lee tus anuncios activos de Mercado Libre y los compara con tu inventario">Sincronizar con Mercado Libre</button>
       </div>
     </form>
     <div id="crmPreview"></div>
+    <div id="syncResult"></div>
     <div id="batchResult"></div>
   </section>
 
@@ -538,8 +540,135 @@ $('#batchCrmMissing').addEventListener('click', async () => {
   );
 });
 
+// Reads the active Mercado Libre listings and compares them with the inventory. Reports first; adds only on request.
+$('#syncMl').addEventListener('click', async () => {
+  const out = $('#syncResult');
+  const btn = $('#syncMl');
+  if (!session.loggedIn) await renderChrome();
+  if (!session.loggedIn) {
+    out.replaceChildren(message('warn', 'Abre Chrome e inicia sesión en Mercado Libre con el botón de arriba a la derecha.'));
+    return;
+  }
+  const controller = new AbortController();
+  const label = el('p', { className: 'note', textContent: 'Abriendo Mercado Libre…' });
+  const alertBox = el('div');
+  let syncId = null;
+  const stop = el('button', { type: 'button', className: 'stop-btn', textContent: 'Detener' });
+  stop.onclick = () => {
+    stop.disabled = true;
+    stop.textContent = 'Deteniendo…';
+    const asked = syncId
+      ? fetch('/api/ml/batch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ batchId: syncId }) }).catch(() => {})
+      : Promise.resolve();
+    asked.finally(() => controller.abort());
+  };
+  out.replaceChildren(label, alertBox, el('div', { className: 'batch-controls' }, stop));
+  btn.disabled = true;
+  let result = null;
+  try {
+    await streamFrom('/api/inventory/sync', {}, evt => {
+      if (evt.type === 'start') syncId = evt.batchId;
+      else if (evt.type === 'phase') label.textContent = evt.phase === 'leyendo' ? 'Leyendo tus anuncios activos en Mercado Libre…' : `Comparando ${evt.total} anuncios con tu inventario…`;
+      else if (evt.type === 'page') label.textContent = `Leyendo tus anuncios activos… página ${evt.page} (${evt.found} anuncios)`;
+      else if (evt.type === 'progress') label.textContent = `Comparando… ${evt.done} de ${evt.total} · faltan en el inventario: ${evt.por_agregar}`;
+      else if (evt.type === 'captcha') {
+        // Pending: the user must solve it in Chrome. Solved: the app has verified it in that same tab and goes on.
+        alertBox.replaceChildren(message(evt.state === 'pending' ? 'warn' : 'ok', evt.message));
+        if (evt.state === 'solved') setTimeout(() => alertBox.replaceChildren(), 4000);
+      } else if (evt.type === 'done') result = evt.result;
+      else if (evt.type === 'error') throw new Error(evt.message);
+    }, controller.signal);
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      out.replaceChildren(message('warn', `No se pudo sincronizar: ${err.message}`));
+      btn.disabled = false;
+      return;
+    }
+  }
+  btn.disabled = false;
+  if (!result) { out.replaceChildren(message('warn', 'Sincronización detenida. No se agregó nada.')); return; }
+  renderSyncResult(out, result);
+});
+
+// Properties Plusval no longer lists: each listing can be paused on Mercado Libre, one by one or all together.
+function unavailableList(items) {
+  if (!items?.length) return null;
+  const rows = items.map(i => {
+    const state = el('span', { className: 'state' });
+    const btn = el('button', { type: 'button', textContent: 'Desactivar' });
+    // Only a confirmed "no longer on Plusval" can be paused; "could not check" never gets the button.
+    const confirmed = i.motivo === 'Ya no está en Plusval';
+    const pause = async () => {
+      btn.disabled = true;
+      state.textContent = 'Pausando…';
+      try {
+        const res = await api('/api/inventory/sync/pause', { id: i.id, code: i.code });
+        state.textContent = res.ok ? 'Pausado' : (res.message || 'No se pudo pausar');
+        state.className = res.ok ? 'state ok' : 'state err';
+        if (!res.ok) btn.disabled = false;
+        return res.ok;
+      } catch (err) {
+        state.textContent = err.message;
+        state.className = 'state err';
+        btn.disabled = false;
+        return false;
+      }
+    };
+    btn.onclick = pause;
+    return { li: el('li', {}, el('span', { textContent: `Propiedad ${i.id}: ${i.motivo} ` }), confirmed ? btn : '', state), pause, confirmed, btn };
+  });
+  const all = el('button', { type: 'button', className: 'primary', textContent: `Desactivar ${rows.filter(r => r.confirmed).length} ${rows.filter(r => r.confirmed).length === 1 ? 'anuncio' : 'anuncios'}` });
+  all.onclick = async () => {
+    const todo = rows.filter(r => r.confirmed && !r.btn.disabled);
+    if (!todo.length || !confirm(`¿Pausar ${todo.length} anuncios en Mercado Libre? Dejan de verse, pero se pueden reactivar.`)) return;
+    all.disabled = true;
+    for (const r of todo) await r.pause();
+    all.disabled = false;
+  };
+  return el('details', { open: true }, el('summary', { textContent: `No disponibles en Plusval (${items.length})` }),
+    el('ul', { className: 'items' }, ...rows.map(r => r.li)), rows.some(r => r.confirmed) ? el('div', { className: 'batch-controls' }, all) : '');
+}
+
+function renderSyncResult(out, r) {
+  const list = (title, items, fmt) => items?.length
+    ? el('details', {}, el('summary', { textContent: `${title} (${items.length})` }), el('ul', { className: 'items' }, ...items.map(i => el('li', { textContent: fmt(i) }))))
+    : null;
+  const lines = [
+    `Anuncios activos leídos: ${r.leidos ?? 0}`,
+    `Ya estaban en tu inventario: ${r.ya_en_inventario ?? 0}`,
+    `Faltan en tu inventario y siguen en Plusval: ${r.por_agregar?.length ?? 0}`
+  ];
+  const parts = [
+    el('p', { className: 'note', textContent: r.detenido ? 'Detenida antes de terminar. Resultado parcial, no se agregó nada.' : lines.join(' · ') }),
+    unavailableList(r.no_disponibles),
+    list('Sin ID de Plusval en la descripción', r.sin_id, c => `Anuncio MRD-${c}`),
+    list('Su ID de Plusval ya tiene fila en el inventario', r.ya_existe_por_id, i => `Propiedad ${i.id} (anuncio MRD-${i.code})`),
+    list('No se pudieron leer', r.errores, i => `MRD-${i.code}: ${i.motivo}`)
+  ];
+  if (r.por_agregar?.length && !r.detenido) {
+    parts.push(list('Se agregarán al inventario', r.por_agregar, i => `Propiedad ${i.id} · ${i.title}`));
+    const add = el('button', { type: 'button', className: 'primary', textContent: `Agregar ${r.por_agregar.length} al inventario` });
+    const done = el('p', { className: 'note' });
+    add.onclick = async () => {
+      add.disabled = true;
+      done.textContent = 'Agregando…';
+      try {
+        const res = await api('/api/inventory/sync/add', { rows: r.por_agregar.map(i => ({ id: i.id, title: i.title, url: i.url })) });
+        done.textContent = `Agregadas: ${res.added.length}. Ya existían: ${res.skipped.length}. Inválidas: ${res.invalid.length}.`;
+      } catch (err) {
+        done.textContent = `No se pudo agregar: ${err.message}`;
+        add.disabled = false;
+      }
+    };
+    parts.push(el('div', { className: 'batch-controls' }, add), done);
+  }
+  out.replaceChildren(...parts.filter(Boolean));
+}
+
 $('#batchForm').addEventListener('submit', async e => {
   e.preventDefault();
+  // A second batch would share the Detener button and could publish the same listing twice.
+  if (batchActive) { showToast('Ya hay una publicación en curso. Espera a que termine o deténla.'); return; }
   const out = $('#batchResult');
   const btn = $('#batchBtn');
   const count = Math.max(1, Math.min(50, Number($('#batchCount').value) || 1));
@@ -559,7 +688,16 @@ $('#batchForm').addEventListener('submit', async e => {
   const notes = el('div');
   const bar = el('div', { className: 'progress' }, el('div', { className: 'progress-head' }, label, pct), track);
   const stop = el('button', { type: 'button', className: 'stop-btn', textContent: 'Detener' });
-  stop.onclick = () => { controller.abort(); stop.disabled = true; stop.textContent = 'Deteniendo…'; };
+  let activeBatchId = null;
+  stop.onclick = () => {
+    stop.disabled = true;
+    stop.textContent = 'Deteniendo…';
+    // Tell the server to stop first, then drop the connection.
+    const asked = activeBatchId
+      ? fetch('/api/ml/batch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ batchId: activeBatchId }) }).catch(() => {})
+      : Promise.resolve();
+    asked.finally(() => controller.abort());
+  };
   out.replaceChildren(bar,
     el('p', { className: 'note', textContent: 'Se publican una por una. No cierres Chrome ni esta página.' }),
     el('div', { className: 'batch-controls' }, stop), notes, list);
@@ -654,6 +792,7 @@ $('#batchForm').addEventListener('submit', async e => {
   try {
     await streamFrom('/api/ml/batch', { source: $('#batchSource').value, count }, async evt => {
       if (evt.type === 'plan') {
+        activeBatchId = evt.batchId;
         total = evt.ids.length;
         evt.ids.forEach((id, i) => {
           const name = el('span', { textContent: `Propiedad ${id}` });

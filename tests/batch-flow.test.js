@@ -137,6 +137,28 @@ describe('Batch flow', () => {
     assert.equal(events.find(e => e.type === 'batch-done').published, 1);
   });
 
+  test('Detener while the publication waits for the queue never publishes it', async () => {
+    let calls = 0;
+    state.publish = async () => { calls++; return { published: true, url: 'https://ml.example/9' }; };
+    // Something else (a sync, another user) holds the shared queue.
+    let release;
+    const held = exclusive(() => new Promise(resolve => { release = resolve; }));
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/116', count: 1 });
+    let stopSent = false, batchId;
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'item-info' && !stopSent) {
+        stopSent = true;
+        await post('/api/ml/batch/stop', { batchId });
+        release();
+      }
+      if (evt.type === 'plan') batchId = evt.batchId;
+    });
+    await held;
+    assert.equal(calls, 0);
+    assert.equal(events.find(e => e.type === 'item-done').message, 'Detenido antes de publicar');
+    assert.equal(events.find(e => e.type === 'batch-done').published, 0);
+  });
+
   test('closing the page while an item fails does not hold the lock for the decision timeout', async () => {
     let release;
     const gate = new Promise(resolve => { release = resolve; });
