@@ -331,6 +331,24 @@ function suggestionMatches(suggestion, sector, city) {
   });
 }
 
+// Clicks the first suggestion accepted by `matches`, re-reading the list when a click fails. Returns its text, or null.
+async function clickSuggestion(options, matches, attempts = 3) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const count = Math.min(await options.count(), 8);
+    for (let i = 0; i < count; i++) {
+      const text = (await options.nth(i).innerText().catch(() => '')).trim();
+      if (!matches(text)) continue;
+      try {
+        await options.nth(i).click({ timeout: 5000 });
+        return text;
+      } catch {
+        break;
+      }
+    }
+  }
+  return null;
+}
+
 // Mercado Libre hides the exact address by default; the listings should show it.
 async function showExactAddress(page) {
   const box = page.getByRole('checkbox', { name: /Ocultar dirección exacta/i });
@@ -341,7 +359,8 @@ async function showExactAddress(page) {
   }
 }
 
-async function fillLocation(page, property) {
+// `chosenAddress` is a suggestion the user picked in the app after none matched: select exactly that one.
+async function fillLocation(page, property, chosenAddress = null) {
   const { sector, city } = property.location;
   const input = page.getByPlaceholder(ADDRESS_PLACEHOLDER);
   const options = page.locator('[role=listbox] li, [role=listbox] [role=option]');
@@ -349,7 +368,13 @@ async function fillLocation(page, property) {
   const seen = [];
   // Mercado Libre finds "Costa Verde" but not "Independencia - Costa Verde": search each part of the sector, most specific first.
   const parts = String(sector || '').split('-').map(p => p.trim()).filter(Boolean).reverse();
-  for (const query of [...parts, [sector, city].filter(Boolean).join(', '), city].filter(Boolean)) {
+  const matches = chosenAddress
+    ? text => normalizeText(text) === normalizeText(chosenAddress)
+    : text => suggestionMatches(text, sector, city);
+  const queries = chosenAddress
+    ? [chosenAddress, chosenAddress.split(',')[0].trim()]
+    : [...parts, [sector, city].filter(Boolean).join(', '), city];
+  for (const query of queries.filter(Boolean)) {
     await input.click();
     await input.fill('');
     await input.pressSequentially(query, { delay: 60 });
@@ -362,22 +387,20 @@ async function fillLocation(page, property) {
     const texts = [];
     for (let i = 0; i < count; i++) texts.push((await options.nth(i).innerText()).trim());
     seen.push(...texts);
-    const match = texts.findIndex(t => suggestionMatches(t, sector, city));
-    if (match >= 0) {
-      // The list can re-render and close between reading it and clicking; fail fast and search again instead of waiting 30 s.
-      try {
-        await options.nth(match).click({ timeout: 5000 });
-      } catch {
-        continue;
-      }
-      suggestion = texts[match];
-      break;
+    if (texts.some(matches)) {
+      // The list can re-render and close between reading it and clicking. Re-read it and retry the same option
+      // before searching again: moving on dropped a valid match whose click had only failed once.
+      suggestion = await clickSuggestion(options, matches);
+      if (suggestion) break;
     }
+  }
+  if (!suggestion && chosenAddress) {
+    throw new StopError(`No pude seleccionar "${chosenAddress}" en Mercado Libre. Elígela en Chrome y pulsa Continuar.`);
   }
   if (!suggestion) {
     const target = [sector, city].filter(Boolean).join(', ');
     const err = new StopError(seen.length
-      ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta en Chrome.`
+      ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta de la lista.`
       : `Mercado Libre no sugirió ninguna dirección para "${target}". Escríbela en Chrome.`);
     if (seen.length) err.choice = { field: 'dirección', wanted: target, options: [...new Set(seen)] };
     throw err;
@@ -674,8 +697,13 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       lastChoice = null;
       await page.bringToFront();
       stage(resume.stage);
-      await resumeStage(page, property, phone, resume);
-      steps.push(`${resume.stage} (reanudado)`);
+      if (resume.chosenAddress && resume.stage === 'Ubicación') {
+        // The user picked one of Mercado Libre's suggestions in the app: select it here and finish the location.
+        steps.push(`Ubicación (elegida): ${await fillLocation(page, property, resume.chosenAddress)}`);
+      } else {
+        await resumeStage(page, property, phone, resume);
+        steps.push(`${resume.stage} (reanudado)`);
+      }
       next = middle.indexOf(resume.stage) + 1;
     } else if (resumed && resume.stage === 'Publicando') {
       await page.bringToFront();
@@ -712,7 +740,9 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     }
     if (err instanceof StopError) return { published: false, stopped: true, steps, resume: where, message: err.message, choice: err.choice };
     console.error(`Publicación falló tras [${steps.join(' → ') || 'inicio'}]: ${err.message.split('\n')[0]}`);
-    const failure = new Error('No se pudo publicar. Revisa Chrome y vuelve a intentar.');
+    // Keep the real cause in the message: the generic text alone hides what failed (it was only in the server console).
+    const cause = err.message.split('\n')[0].slice(0, 160);
+    const failure = new Error(`No se pudo publicar. Revisa Chrome y vuelve a intentar. Causa: ${cause}`);
     failure.resume = where;
     throw failure;
   } finally {

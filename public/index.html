@@ -772,7 +772,8 @@ $('#batchForm').addEventListener('submit', async e => {
     const overlay = el('div', { className: 'overlay' });
     const input = choice?.options?.length ? el('input', {
       type: 'text',
-      placeholder: `Confirma: ya escribiste "${choice.wanted.toLowerCase()}" en Chrome`,
+      placeholder: 'Toca una dirección de la lista',
+      'aria-label': 'Dirección elegida',
       className: 'overlay-input'
     }) : null;
     const title = el('h2', { id: 'alertTitle', textContent: 'No se pudo publicar esta propiedad' });
@@ -781,8 +782,10 @@ $('#batchForm').addEventListener('submit', async e => {
     const halt = el('button', { type: 'button', className: 'overlay-btn', textContent: 'Detener lote', onclick: () => close({ action: 'stop' }) });
     if (input) {
       const norm = text => text.normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
+      // Valid: one of Mercado Libre's suggestions, or the wanted text when it was already typed in Chrome.
+      const accepted = [choice.wanted, ...choice.options].map(norm);
       input.addEventListener('input', () => {
-        retry.disabled = norm(input.value) !== norm(choice.wanted);
+        retry.disabled = !accepted.includes(norm(input.value));
       });
       input.addEventListener('keydown', e => {
         if (e.key === 'Enter' && !retry.disabled) { e.preventDefault(); retry.click(); }
@@ -793,8 +796,15 @@ $('#batchForm').addEventListener('submit', async e => {
       el('p', { className: 'overlay-text', textContent: message }),
       ...(choice?.options?.length ? [
         el('p', { className: 'overlay-text', textContent: `${choice.field}: ${choice.wanted}` }),
-        el('p', { className: 'overlay-text', textContent: 'Opciones de Mercado Libre:' }),
-        el('ul', { className: 'overlay-list' }, ...choice.options.map(o => el('li', { textContent: o }))),
+        el('p', { className: 'overlay-text', textContent: 'Toca la dirección correcta de Mercado Libre:' }),
+        el('ul', { className: 'overlay-list' }, ...choice.options.map(o => {
+          const pick = () => { input.value = o; input.dispatchEvent(new Event('input')); input.focus(); };
+          return el('li', {
+            textContent: o, tabIndex: 0, role: 'button', className: 'overlay-option',
+            onclick: pick,
+            onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } }
+          });
+        })),
         input
       ] : []),
       el('div', { className: 'overlay-actions' }, retry, ok, halt)

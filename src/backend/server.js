@@ -252,6 +252,8 @@ app.post('/api/ml/batch/count', async (req, res) => {
 
 const DECISION_TIMEOUT_MS = 30 * 60 * 1000;
 const pendingDecisions = new Map();
+// The suggestion the user picked for a retry, keyed by batch: handed to the publisher so it selects exactly that one.
+const chosenAnswers = new Map();
 // Running batches by id, so Detener can stop one explicitly instead of relying on the connection closing.
 const activeBatches = new Map();
 
@@ -285,8 +287,14 @@ app.post('/api/ml/batch/decision', (req, res) => {
   if (!pending || pending.owner !== user) return res.status(404).json({ error: 'No hay una decisión pendiente' });
   const action = ['continue', 'retry'].includes(req.body?.action) ? req.body.action : 'stop';
   if (process.env.TRACE) console.log('[trace:server]', JSON.stringify({ type: 'decision-received', action, hasAnswer: !!req.body?.answer, wantsChoice: !!pending.choice }));
-  if (action === 'retry' && pending.choice && normalizeAnswer(req.body?.answer) !== normalizeAnswer(pending.choice.wanted)) {
-    return res.status(400).json({ error: `Escribe exactamente "${pending.choice.wanted}" para reintentar` });
+  if (action === 'retry' && pending.choice) {
+    const answer = normalizeAnswer(req.body?.answer);
+    // Either the user already typed it in Chrome (the wanted text), or picked one of Mercado Libre's suggestions here.
+    const picked = (pending.choice.options || []).find(o => normalizeAnswer(o) === answer);
+    if (!picked && answer !== normalizeAnswer(pending.choice.wanted)) {
+      return res.status(400).json({ error: `Elige una de las opciones de Mercado Libre o escribe exactamente "${pending.choice.wanted}" para reintentar` });
+    }
+    if (picked) chosenAnswers.set(String(req.body.batchId), picked);
   }
   pending.finish(action);
   res.json({ ok: true, action });
@@ -321,6 +329,7 @@ app.post('/api/ml/batch', async (req, res) => {
     res.on('close', () => {
       cancelled = !res.writableFinished;
       activeBatches.delete(batchId);
+      chosenAnswers.delete(batchId);
       pendingDecisions.get(batchId)?.finish('stop');
     });
     send({ type: 'plan', batchId, ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
@@ -386,7 +395,10 @@ app.post('/api/ml/batch', async (req, res) => {
         send({ type: 'awaiting-decision', batchId, index, id, message: outcome.message, choice: outcome.choice });
         const decision = await waitForDecision(batchId, user, outcome.choice);
         if (decision === 'retry') {
-          resume = outcome.resume || null;
+          resume = outcome.resume ? { ...outcome.resume } : null;
+          const chosen = chosenAnswers.get(batchId);
+          chosenAnswers.delete(batchId);
+          if (chosen && resume) resume.chosenAddress = chosen;
           send({ type: 'retrying', index, id });
           continue;
         }
