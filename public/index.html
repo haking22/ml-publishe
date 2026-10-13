@@ -351,8 +351,9 @@ function selectMode(mode) {
   $('#single').hidden = !isSingle;
   $('#many').hidden = !isMany;
   $('#inventory').hidden = !isInventory;
-  if (isInventory) loadInventory();
-  else if (!isMany) $('#url').focus();
+  // Only the first visit loads the table: coming back keeps the validation result and the page the user was on.
+  if (isInventory && !inventoryLoaded) loadInventory();
+  else if (!isMany && !isInventory) $('#url').focus();
 }
 $('#tabOne').onclick = () => selectMode('single');
 $('#tabMany').onclick = () => selectMode('many');
@@ -494,13 +495,18 @@ function inventoryTable(items) {
 const needsReview = item => item.plusvalStatus === 'unavailable' || !item.lastValidatedAt;
 let showAllInventory = false;
 let inventoryPage = 1;
+// What the last validation showed, and whether the table was loaded, so switching tabs keeps the results.
+let inventoryExtra = [];
+let inventoryLoaded = false;
 const INVENTORY_PAGE_SIZE = 25;
 
-async function loadInventory(extra = []) {
+async function loadInventory(extra = inventoryExtra) {
   const content = $('#inventoryContent');
   content.replaceChildren(el('p', { className: 'muted', textContent: 'Cargando inventario…' }));
   try {
     const data = await api('/api/inventory');
+    inventoryExtra = extra;
+    inventoryLoaded = true;
     if (data.items.length === 0) {
       content.replaceChildren(el('p', { className: 'muted', textContent: 'Aún no has publicado ninguna propiedad. Pega un link en Una propiedad para empezar.' }));
       return;
