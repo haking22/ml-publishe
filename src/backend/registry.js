@@ -91,7 +91,36 @@ async function markClosed(userId, propertyId) {
   );
 }
 
+/**
+ * Every inventory row of the user, including the ones removed, so a sync never brings one back.
+ */
+async function getInventoryForSync(userId) {
+  const result = await db.query(
+    'SELECT property_id, ml_url, ml_item_id, deleted_at FROM inventory WHERE user_id = $1',
+    [userId]
+  );
+  return result.rows;
+}
+
+/**
+ * Insert-only: a row that already exists (active or removed) is left exactly as it is.
+ * Returns true when a new row was added.
+ */
+async function insertIfMissing(userId, { property_id, title, source_url, ml_url, ml_item_id }) {
+  const now = new Date();
+  const result = await db.query(
+    `INSERT INTO inventory (user_id, property_id, title, source_url, ml_url, ml_item_id, published_at, updated_at, synced_at, deleted_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7, NULL)
+     ON CONFLICT (user_id, property_id) DO NOTHING
+     RETURNING property_id`,
+    [userId, String(property_id), title, source_url, ml_url, ml_item_id, now]
+  );
+  return result.rowCount > 0;
+}
+
 module.exports = {
+  getInventoryForSync,
+  insertIfMissing,
   getDueForValidation,
   getItem,
   markValidation,

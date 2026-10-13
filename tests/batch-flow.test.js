@@ -137,6 +137,80 @@ describe('Batch flow', () => {
     assert.equal(events.find(e => e.type === 'batch-done').published, 1);
   });
 
+  const failWithOptions = () => ({
+    published: false, stopped: true, message: 'ninguna coincide',
+    resume: { stage: 'Ubicación', form: 'f3' },
+    choice: { field: 'dirección', wanted: 'Av. España, Santo Domingo Este', options: ['Av. España, Punta Cana, República Dominicana', 'Av. España, Santo Domingo Este, República Dominicana'] }
+  });
+
+  test('retry with a suggestion the user picked hands exactly that suggestion to the publisher', async () => {
+    const seen = [];
+    state.publish = async (...args) => {
+      seen.push(args[4]?.resume || null);
+      return seen.length === 1 ? failWithOptions() : { published: true, url: 'https://ml.example/3' };
+    };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/117', count: 1 });
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') {
+        const ok = await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry', answer: 'av. espana, santo domingo este, republica dominicana' });
+        assert.equal(ok.status, 200);
+      }
+    });
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].chosenAddress, 'Av. España, Santo Domingo Este, República Dominicana');
+    assert.equal(seen[1].stage, 'Ubicación');
+    assert.equal(events.find(e => e.type === 'batch-done').published, 1);
+  });
+
+  test('retry with the wanted text (already typed in Chrome) does not choose an address', async () => {
+    const seen = [];
+    state.publish = async (...args) => {
+      seen.push(args[4]?.resume || null);
+      return seen.length === 1 ? failWithOptions() : { published: true, url: 'https://ml.example/4' };
+    };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/118', count: 1 });
+    await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry', answer: 'Av. España, Santo Domingo Este' });
+    });
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].chosenAddress, undefined);
+  });
+
+  test('retry with an answer that is not an option is refused and the batch keeps waiting', async () => {
+    state.publish = async () => failWithOptions();
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/119', count: 1 });
+    let refused;
+    await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') {
+        refused = await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry', answer: 'otra cosa' });
+        await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'stop' });
+      }
+    });
+    assert.equal(refused.status, 400);
+  });
+
+  test('Detener while the publication waits for the queue never publishes it', async () => {
+    let calls = 0;
+    state.publish = async () => { calls++; return { published: true, url: 'https://ml.example/9' }; };
+    // Something else (a sync, another user) holds the shared queue.
+    let release;
+    const held = exclusive(() => new Promise(resolve => { release = resolve; }));
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/116', count: 1 });
+    let stopSent = false, batchId;
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'item-info' && !stopSent) {
+        stopSent = true;
+        await post('/api/ml/batch/stop', { batchId });
+        release();
+      }
+      if (evt.type === 'plan') batchId = evt.batchId;
+    });
+    await held;
+    assert.equal(calls, 0);
+    assert.equal(events.find(e => e.type === 'item-done').message, 'Detenido antes de publicar');
+    assert.equal(events.find(e => e.type === 'batch-done').published, 0);
+  });
+
   test('closing the page while an item fails does not hold the lock for the decision timeout', async () => {
     let release;
     const gate = new Promise(resolve => { release = resolve; });

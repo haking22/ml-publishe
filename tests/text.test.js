@@ -24,3 +24,20 @@ describe('Plain-text descriptions', () => {
     assert.equal(toPlainText('Uno\n\n\n\nDos   tres'), 'Uno\n\nDos tres');
   });
 });
+
+describe('Plusval JS variables', () => {
+  const { readJsVar } = require('../src/backend/services/scraper');
+
+  test('decodes accents written as JS escapes', () => {
+    assert.equal(readJsVar('var propertySector = "Av. Espa\\u00f1a";', 'propertySector'), 'Av. España');
+  });
+
+  test('plain text and unquoted numbers are left as they are', () => {
+    assert.equal(readJsVar('var propertyCity = "Santo Domingo Este";', 'propertyCity'), 'Santo Domingo Este');
+    assert.equal(readJsVar('var propertyLatitude = 18.47;', 'propertyLatitude'), '18.47');
+  });
+
+  test('a missing variable is null', () => {
+    assert.equal(readJsVar('var other = "x";', 'propertySector'), null);
+  });
+});

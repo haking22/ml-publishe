@@ -28,7 +28,12 @@ function extractPropertyId(url) {
 
 function readJsVar(html, name) {
   const match = html.match(new RegExp(`var ${name} = ("?)([^";\\n]*)\\1;`));
-  return match ? match[2] : null;
+  if (!match) return null;
+  // Plusval writes accents as JS escapes ("España"); without decoding them the sector never matches Mercado Libre's suggestions.
+  if (match[1]) {
+    try { return JSON.parse(`"${match[2]}"`); } catch { /* keep the raw text */ }
+  }
+  return match[2];
 }
 
 function toNumber(text) {
@@ -163,4 +168,4 @@ async function listPropertyIds(searchUrl, needed, exclude = new Set()) {
   return found;
 }
 
-module.exports = { scrapeProperty, extractPropertyId, listPropertyIds, toPlainText };
+module.exports = { scrapeProperty, extractPropertyId, listPropertyIds, toPlainText, readJsVar };
