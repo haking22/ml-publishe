@@ -13,7 +13,7 @@
 <title>Publicar en Mercado Libre</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700;800&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/styles-improved.css">
 </head>
 <body>
@@ -37,8 +37,8 @@
 
   <div class="modes" role="tablist" aria-label="Modo de publicación">
     <button type="button" role="tab" id="tabOne" aria-selected="true" aria-controls="single">Una propiedad</button>
-    <button type="button" role="tab" id="tabMany" aria-selected="false" aria-controls="many">Validar el CRM</button>
-    <button type="button" role="tab" id="tabInventory" aria-selected="false" aria-controls="inventory">Inventario</button>
+    <button type="button" role="tab" id="tabMany" tabindex="-1" aria-selected="false" aria-controls="many">Validar el CRM</button>
+    <button type="button" role="tab" id="tabInventory" tabindex="-1" aria-selected="false" aria-controls="inventory">Inventario</button>
   </div>
 
   <section id="single" role="tabpanel" aria-labelledby="tabOne">
@@ -83,7 +83,10 @@
 <script>
 const $ = s => document.querySelector(s);
 const el = (tag, props = {}, ...children) => {
-  const node = Object.assign(document.createElement(tag), props);
+  const { 'aria-label': ariaLabel, ...rest } = props;
+  const node = Object.assign(document.createElement(tag), rest);
+  // Hyphenated names are attributes, not properties: Object.assign would silently skip them.
+  if (ariaLabel != null) node.setAttribute('aria-label', ariaLabel);
   node.append(...children.filter(c => c != null));
   return node;
 };
@@ -343,6 +346,8 @@ function selectMode(mode) {
   $('#tabOne').setAttribute('aria-selected', String(isSingle));
   $('#tabMany').setAttribute('aria-selected', String(isMany));
   $('#tabInventory').setAttribute('aria-selected', String(isInventory));
+  // Roving tabindex: only the selected tab is in the Tab order; arrows move between them.
+  for (const t of [$('#tabOne'), $('#tabMany'), $('#tabInventory')]) t.tabIndex = t.getAttribute('aria-selected') === 'true' ? 0 : -1;
   $('#single').hidden = !isSingle;
   $('#many').hidden = !isMany;
   $('#inventory').hidden = !isInventory;
@@ -352,6 +357,22 @@ function selectMode(mode) {
 $('#tabOne').onclick = () => selectMode('single');
 $('#tabMany').onclick = () => selectMode('many');
 $('#tabInventory').onclick = () => selectMode('inventory');
+// ARIA tabs pattern: arrows, Home and End move and select the tab.
+const TAB_MODES = [['tabOne', 'single'], ['tabMany', 'many'], ['tabInventory', 'inventory']];
+$('#tabOne').parentElement.addEventListener('keydown', e => {
+  const current = TAB_MODES.findIndex(([id]) => document.activeElement?.id === id);
+  if (current < 0) return;
+  let next = null;
+  if (e.key === 'ArrowRight') next = (current + 1) % TAB_MODES.length;
+  else if (e.key === 'ArrowLeft') next = (current - 1 + TAB_MODES.length) % TAB_MODES.length;
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = TAB_MODES.length - 1;
+  if (next === null) return;
+  e.preventDefault();
+  const [id, mode] = TAB_MODES[next];
+  selectMode(mode);
+  $('#' + id).focus();
+});
 
 let validating = false;
 
@@ -430,19 +451,20 @@ const shortDate = value => new Date(value).toLocaleDateString('es-DO');
 // Each action is its own cell, so the user always knows which column does what.
 function pauseCell(item) {
   if (item.plusvalStatus !== 'unavailable' || item.pausedAt) return dash();
-  return el('button', { type: 'button', className: 'action-btn', textContent: 'Pausar',
+  return el('button', { type: 'button', className: 'action-btn', textContent: 'Pausar', 'aria-label': `Pausar ${item.title}`,
     onclick: e => listingAction(e.currentTarget, '/api/listings/pause', item, `¿Pausar "${item.title}" en Mercado Libre?\n\nYa no aparece disponible en Plusval. Podrás reactivarla después desde Mercado Libre.`) });
 }
 
 function deleteCell(item) {
   if (item.plusvalStatus !== 'unavailable' || !item.pausedAt) return dash();
-  return el('button', { type: 'button', className: 'action-btn danger', textContent: 'Eliminar',
+  return el('button', { type: 'button', className: 'action-btn danger', textContent: 'Eliminar', 'aria-label': `Eliminar ${item.title}`,
     onclick: e => listingAction(e.currentTarget, '/api/listings/delete', item, `¿Eliminar "${item.title}" de Mercado Libre?\n\nEsta acción no se puede deshacer.`) });
 }
 
 // One row per published property. Plusval status is only known after a validation run.
 function inventoryTable(items) {
-  const heads = ['Propiedad', 'Publicada', 'Plusval', 'Última validación', 'En Mercado Libre', 'Enlace', 'Pausar', 'Eliminar'];
+  // The Plusval state decides the next step, so it sits right after the title.
+  const heads = ['Propiedad', 'Plusval', 'Publicada', 'Última validación', 'En Mercado Libre', 'Enlace', 'Pausar', 'Eliminar'];
   const head = el('thead', {}, el('tr', {}, ...heads.map(text => el('th', { scope: 'col', textContent: text }))));
   const body = el('tbody', {}, ...items.map(item => {
     const plusval = item.plusvalStatus === 'unavailable'
@@ -450,12 +472,12 @@ function inventoryTable(items) {
       : item.lastValidatedAt ? el('span', { className: 'state ok', textContent: 'Disponible' }) : el('span', { className: 'muted', textContent: 'Sin validar' });
     const mlState = item.pausedAt ? el('span', { className: 'state', textContent: 'Pausada' }) : dash();
     const link = /^https:\/\//.test(item.mlUrl || '')
-      ? el('a', { href: item.mlUrl, target: '_blank', rel: 'noopener', textContent: 'Ver' })
+      ? el('a', { href: item.mlUrl, target: '_blank', rel: 'noopener', textContent: 'Ver', 'aria-label': `Ver anuncio: ${item.title}` })
       : dash();
     return el('tr', {},
       el('th', { scope: 'row', textContent: item.title }),
-      el('td', { textContent: shortDate(item.publishedAt) }),
       el('td', {}, plusval),
+      el('td', { textContent: shortDate(item.publishedAt) }),
       el('td', { textContent: item.lastValidatedAt ? shortDate(item.lastValidatedAt) : '—' }),
       el('td', {}, mlState),
       el('td', {}, link),
@@ -468,6 +490,12 @@ function inventoryTable(items) {
       head, body));
 }
 
+// Needs a look: not checked yet, or Plusval says it is gone. Everything else is only noise on this screen.
+const needsReview = item => item.plusvalStatus === 'unavailable' || !item.lastValidatedAt;
+let showAllInventory = false;
+let inventoryPage = 1;
+const INVENTORY_PAGE_SIZE = 25;
+
 async function loadInventory(extra = []) {
   const content = $('#inventoryContent');
   content.replaceChildren(el('p', { className: 'muted', textContent: 'Cargando inventario…' }));
@@ -478,7 +506,20 @@ async function loadInventory(extra = []) {
       return;
     }
     const validate = el('button', { type: 'button', id: 'validateBtn', className: 'primary validate-btn', textContent: 'Validar propiedades', onclick: validateInventory });
-    const list = inventoryTable(data.items);
+    const review = data.items.filter(needsReview);
+    const all = showAllInventory ? data.items : review;
+    const pages = Math.max(1, Math.ceil(all.length / INVENTORY_PAGE_SIZE));
+    inventoryPage = Math.min(Math.max(1, inventoryPage), pages);
+    const start = (inventoryPage - 1) * INVENTORY_PAGE_SIZE;
+    const visible = all.slice(start, start + INVENTORY_PAGE_SIZE);
+    const toggle = el('button', {
+      type: 'button', textContent: showAllInventory ? `Ver solo por revisar (${review.length})` : `Ver todas (${data.items.length})`,
+      onclick: () => { showAllInventory = !showAllInventory; inventoryPage = 1; loadInventory(extra); }
+    });
+    const pager = pages > 1 ? el('nav', { className: 'pager', 'aria-label': 'Páginas del inventario' },
+      el('button', { type: 'button', textContent: 'Anterior', disabled: inventoryPage === 1, onclick: () => { inventoryPage--; loadInventory(extra); } }),
+      el('span', { className: 'muted', textContent: `Página ${inventoryPage} de ${pages}` }),
+      el('button', { type: 'button', textContent: 'Siguiente', disabled: inventoryPage === pages, onclick: () => { inventoryPage++; loadInventory(extra); } })) : null;
     content.replaceChildren(
       el('div', { className: 'validate-block' },
         el('h2', { textContent: 'Validación de propiedades' }),
@@ -486,8 +527,12 @@ async function loadInventory(extra = []) {
         validate),
       ...extra,
       el('div', { className: 'inventory-block' },
-        el('p', { className: 'muted', textContent: 'Publicadas: ' }, el('strong', { textContent: String(data.count) })),
-        list));
+        el('p', { className: 'muted' },
+          `Por revisar: `, el('strong', { textContent: String(review.length) }), ` de ${data.count} publicadas. `, toggle),
+        visible.length
+          ? inventoryTable(visible)
+          : el('p', { className: 'muted', textContent: 'Nada por revisar. Todas las publicadas están validadas y disponibles en Plusval.' }),
+        pager));
   } catch (err) {
     content.replaceChildren(el('p', { className: 'err-text', textContent: `Error: ${err.message}` }));
   }
