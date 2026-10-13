@@ -388,9 +388,7 @@ async function validateInventory() {
   const meter = el('progress', { max: 1, value: 0 });
   meter.setAttribute('aria-label', 'Avance de la validación');
   const list = el('ul', { className: 'items' });
-  const alerts = el('div');
-  out.prepend(status, meter, alerts, list);
-  let unavailable = [];
+  out.prepend(status, meter, list);
   try {
     await streamFrom('/api/inventory/validate', {}, evt => {
       if (evt.type === 'start') {
@@ -401,7 +399,6 @@ async function validateInventory() {
       if (evt.type === 'item') {
         const state = evt.available === true ? 'Disponible' : evt.available === false ? 'No disponible' : 'Sin comprobar';
         const kind = evt.available === true ? 'ok' : evt.available === false ? 'err' : '';
-        if (evt.available === false) unavailable.push(evt);
         list.append(el('li', {}, el('strong', { textContent: evt.title || `Propiedad ${evt.id}` }),
           el('span', { className: `state ${kind}`, textContent: state }),
           evt.available === false ? el('span', { className: 'muted', textContent: evt.reason }) : null));
@@ -412,13 +409,7 @@ async function validateInventory() {
         status.textContent = `Listo: ${evt.total} revisadas, ${evt.unavailable} no disponibles, ${evt.unknown} sin comprobar`;
       }
     });
-    if (unavailable.length) {
-      alerts.replaceChildren(el('div', { className: 'error-summary' },
-        el('h3', { textContent: `Alerta: ${unavailable.length} ${unavailable.length === 1 ? 'propiedad ya no está' : 'propiedades ya no están'} en Plusval` }),
-        el('ul', {}, ...unavailable.map(u => el('li', { textContent: `${u.title || u.id}: ${u.reason}` }))),
-        el('p', { textContent: 'Cada una tiene su botón para pausarla en Mercado Libre en la lista de abajo.' })));
-    }
-    await loadInventory([status, meter, alerts]);
+    await loadInventory([status, meter]);
   } catch (err) {
     status.textContent = `No se pudo validar: ${err.message}`;
     status.className = 'err-text';
@@ -513,6 +504,15 @@ async function loadInventory(extra = inventoryExtra) {
     }
     const validate = el('button', { type: 'button', id: 'validateBtn', className: 'primary validate-btn', textContent: 'Validar propiedades', onclick: validateInventory });
     const review = data.items.filter(needsReview);
+    // Built from the saved rows, so the summary survives a reload and other devices see it too.
+    const gone = data.items.filter(i => i.plusvalStatus === 'unavailable');
+    const lastChecked = data.items.map(i => i.lastValidatedAt).filter(Boolean).sort().at(-1);
+    const summary = el('div', { className: 'validate-summary' },
+      el('p', { className: 'muted', textContent: lastChecked ? `Última validación en Plusval: ${shortDate(lastChecked)}` : 'Todavía no has validado las propiedades en Plusval.' }),
+      gone.length ? el('div', { className: 'error-summary', role: 'alert' },
+        el('h3', { textContent: `Alerta: ${gone.length} ${gone.length === 1 ? 'propiedad ya no está' : 'propiedades ya no están'} en Plusval` }),
+        el('ul', {}, ...gone.map(i => el('li', { textContent: i.title || `Propiedad ${i.id}` }))),
+        el('p', { textContent: 'Cada una tiene su botón para pausarla en Mercado Libre en la lista de abajo.' })) : null);
     const all = showAllInventory ? data.items : review;
     const pages = Math.max(1, Math.ceil(all.length / INVENTORY_PAGE_SIZE));
     inventoryPage = Math.min(Math.max(1, inventoryPage), pages);
@@ -530,7 +530,8 @@ async function loadInventory(extra = inventoryExtra) {
       el('div', { className: 'validate-block' },
         el('h2', { textContent: 'Validación de propiedades' }),
         el('p', { className: 'muted validate-hint', textContent: 'Comprueba en Plusval si cada propiedad publicada sigue disponible. Las que ya no están aparecen en una alerta.' }),
-        validate),
+        validate,
+        summary),
       ...extra,
       el('div', { className: 'inventory-block' },
         el('p', { className: 'muted' },
