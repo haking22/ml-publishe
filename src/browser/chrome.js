@@ -63,8 +63,23 @@ async function openChrome(userId = 1, url = 'https://www.mercadolibre.com.do/') 
   throw new Error('Chrome no respondió. Ciérralo si ya estaba abierto con este perfil y vuelve a intentar.');
 }
 
+// Chrome with every window closed keeps running but refuses Playwright's first command
+// ("Browser context management is not supported"); one blank tab is enough for it to connect.
+async function ensureOpenTab(port) {
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    const tabs = await (await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(3000) })).json();
+    if (!tabs.some(tab => tab.type === 'page')) {
+      await fetch(`${base}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
+    }
+  } catch {
+    // The connection attempt below reports the real problem.
+  }
+}
+
 async function connect(port = PORT) {
   if (!(await isRunning(port))) throw new Error('Primero abre Chrome desde la app e inicia sesión en Mercado Libre');
+  await ensureOpenTab(port);
   // Chrome sometimes refuses a new CDP session for a moment (seen as "Browser context management is not supported"); try again before failing.
   for (let attempt = 1; ; attempt++) {
     try {
@@ -105,4 +120,4 @@ function launchDedicated(port, profileDir, url = 'https://www.mercadolibre.com.d
   child.unref();
 }
 
-module.exports = { openChrome, connect, isRunning, isLoggedIn, clearMercadoLibreCookies, launchDedicated, portFor, profileFor };
+module.exports = { ensureOpenTab, openChrome, connect, isRunning, isLoggedIn, clearMercadoLibreCookies, launchDedicated, portFor, profileFor };

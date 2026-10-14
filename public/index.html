@@ -59,9 +59,11 @@
       <div class="batch-row">
         <button type="button" id="batchCrmMissing" title="Muestra las propiedades del CRM que aún no están en Mercado Libre">Ver lo que falta del CRM</button>
         <button type="button" id="syncMl" title="Lee tus anuncios activos de Mercado Libre y los compara con tu inventario">Sincronizar con Mercado Libre</button>
+        <button type="button" id="alterestateCheck" title="Comprueba en solo lectura que tu sesión de AlterEstate funciona. No publica nada">Probar AlterEstate</button>
       </div>
     </form>
     <div id="crmPreview"></div>
+    <div id="alterestateResult" aria-live="polite"></div>
     <div id="syncResult"></div>
     <div id="batchResult"></div>
   </section>
@@ -593,6 +595,25 @@ $('#batchCrmMissing').addEventListener('click', async () => {
 });
 
 // Reads the active Mercado Libre listings and compares them with the inventory. Reports first; adds only on request.
+$('#alterestateCheck').addEventListener('click', async () => {
+  const out = $('#alterestateResult');
+  const btn = $('#alterestateCheck');
+  btn.disabled = true;
+  out.replaceChildren(el('p', { className: 'note', textContent: 'Revisando AlterEstate en la Chrome de la app…' }));
+  try {
+    const result = await api('/api/alterestate/check', {});
+    if (!result.open) out.replaceChildren(message('warn', 'Abre Chrome con el botón de arriba a la derecha primero.'));
+    else if (!result.loggedIn) out.replaceChildren(message('warn', 'Inicia sesión en AlterEstate (app.alterestate.com) en la Chrome de la app y vuelve a probar.'));
+    else out.replaceChildren(message('ok', result.properties == null
+      ? 'AlterEstate conectado: sesión iniciada. Prueba de solo lectura, no se publicó nada.'
+      : `AlterEstate conectado: ${result.properties} propiedades en tu cuenta. Prueba de solo lectura, no se publicó nada.`));
+  } catch (err) {
+    out.replaceChildren(message('warn', `No se pudo probar AlterEstate: ${err.message}`));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('#syncMl').addEventListener('click', async () => {
   const out = $('#syncResult');
   const btn = $('#syncMl');

@@ -12,6 +12,7 @@ const { checkAvailability } = require('./services/availability');
 const { pauseListing, deleteListing, mlCodeFromUrl, readActiveListings, readListingDescription, openListingSession } = require('../browser/listings');
 const { syncInventory } = require('./services/ml-sync');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
+const { checkAlterEstate } = require('../browser/alterestate');
 const registry = require('./registry');
 const { recordError, resolveErrors } = require('./publish-errors');
 
@@ -165,6 +166,11 @@ app.get('/api/chrome/status', async (req, res) => {
   const port = chrome.portFor(auth.currentUser(req));
   const open = await chrome.isRunning(port);
   res.json({ open, loggedIn: open ? await chrome.isLoggedIn(port) : false, remote: Boolean(REMOTE_VIEW_URL) });
+});
+
+// Read-only: reports whether AlterEstate has a session in the user's Chrome. It never publishes anything.
+app.post('/api/alterestate/check', async (req, res) => {
+  res.json(await checkAlterEstate(auth.currentUser(req)));
 });
 
 function startStream(res) {

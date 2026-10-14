@@ -3,6 +3,7 @@ const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
 const { connect } = require('./chrome');
+const { readCrmImages } = require('./crm');
 
 const CATEGORY_FOR_TYPE = {
   Apartamento: 'Apartamentos', Penthouse: 'Apartamentos', Casa: 'Casas', Villa: 'Casas',
@@ -78,17 +79,25 @@ async function compressPhoto(bytes) {
 
 const PHOTO_CONCURRENCY = 4;
 
+// Plusval keeps a "-full" file per photo; if one is missing, the "-thumb" of the same photo is better than no photo.
+function photoCandidates(src) {
+  const thumb = src.replace(/-full(\.\w+)$/, '-thumb$1');
+  return thumb === src ? [src] : [src, thumb];
+}
+
 async function fetchPhoto(src) {
-  try {
-    const res = await fetch(src, { signal: AbortSignal.timeout(30000) });
-    if (!res.ok) return null;
-    const original = Buffer.from(await res.arrayBuffer());
-    const bytes = await compressPhoto(original);
-    return { src, bytes, recompressed: bytes !== original };
-  } catch {
-    // A photo that times out or fails is skipped; the listing goes up with the rest.
-    return null;
+  for (const candidate of photoCandidates(src)) {
+    try {
+      const res = await fetch(candidate, { signal: AbortSignal.timeout(30000) });
+      if (!res.ok) continue;
+      const original = Buffer.from(await res.arrayBuffer());
+      const bytes = await compressPhoto(original);
+      return { src: candidate, bytes, recompressed: bytes !== original };
+    } catch {
+      // A photo that times out or fails is skipped; the listing goes up with the rest.
+    }
   }
+  return null;
 }
 
 async function downloadPhotos(images) {
@@ -273,8 +282,8 @@ async function confirmLockedLocation(page) {
   return true;
 }
 
-// True when Continuar stays disabled after a short wait; fields such as the neighborhood list unlock a moment after the city.
-async function continueBlocked(page, task, patienceMs = 3000) {
+// True when Continuar stays disabled after the wait (8 s: slow neighborhood lists such as Gazcue unlock several seconds after the city).
+async function continueBlocked(page, task, patienceMs = 8000) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
   if (!(await btn.count())) return false;
   for (let waited = 0; waited < patienceMs && await btn.isDisabled(); waited += 250) await page.waitForTimeout(250);
@@ -449,9 +458,23 @@ async function waitForPhotosUploaded(page, timeoutMs = 120000) {
 }
 
 async function uploadPhotos(page, property) {
-  const files = await downloadPhotos(property.images);
+  // The public Plusval page is the first source; when it shows no photos, the CRM "Imágenes" tab is read instead.
+  let images = property.images;
+  let crmError = null;
+  if (!images?.length) {
+    images = await readCrmImages(page.context(), property.id).catch(err => {
+      trace('crm images failed', err.message);
+      crmError = err.message;
+      return [];
+    });
+    trace('photos from the CRM tab', images.length);
+  }
+  const files = await downloadPhotos(images);
   try {
-    if (!files.length) throw new StopError('No se pudo descargar ninguna foto de Plusval. Revisa que la propiedad tenga fotos y vuelve a intentar.');
+    if (!files.length) {
+      const why = crmError ? ` No se pudieron leer las fotos del CRM: ${crmError.split('\n')[0]}` : '';
+      throw new StopError(`No se pudo descargar ninguna foto de Plusval. Revisa que la propiedad tenga fotos y vuelve a intentar.${why}`);
+    }
     // Large photo sets can take well over the 30 s default to hand over to the browser.
     await page.locator('input[id^="input-omni-photo-uploader"]').setInputFiles(files, { timeout: 180000 });
   } finally {
@@ -751,4 +774,4 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
 }
 
-module.exports = { publishProperty, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, MAX_PHOTO_SIDE };
+module.exports = { publishProperty, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };

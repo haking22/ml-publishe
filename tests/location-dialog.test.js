@@ -61,6 +61,14 @@ describe('Deciding whether the neighborhood is needed', () => {
     assert.equal(await continueBlocked(pageWithButton(null), 'location_task'), true);
   });
 
+  test('a slow list such as Gazcue that unlocks after 6 seconds is waited for', async () => {
+    assert.equal(await continueBlocked(pageWithButton(6000), 'location_task'), false);
+  });
+
+  test('Continuar still locked after the full wait asks the user for the neighborhood', async () => {
+    assert.equal(await continueBlocked(pageWithButton(9000), 'location_task'), true);
+  });
+
   test('no Continuar on the page is not treated as blocked', async () => {
     assert.equal(await continueBlocked(pageWithButton(null, false), 'location_task'), false);
   });
