@@ -23,6 +23,37 @@ function idsFromText(text) {
   return [...String(text).matchAll(/ID:\s*(\d+)/g)].map(m => m[1]);
 }
 
+// The same endpoint the CRM list calls as it scrolls (25 rows at a time, about 3 s each). Asked directly it
+// returns 200 rows per call, so reading the list takes about a second instead of walking the page.
+const CRM_API = 'https://apiv2.plusval.com.do/api/v2/properties/filtered';
+const CRM_API_PAGE_SIZE = 200;
+
+// Reads the new IDs from the CRM API with the session the page already has. Returns null whenever the API
+// cannot be used (no token, error, unexpected shape), so the caller falls back to scrolling the page.
+async function idsFromCrmApi(page, auth, needed, exclude) {
+  if (!auth) return null;
+  const found = [];
+  try {
+    let last = 1;
+    for (let pageNo = 1; pageNo <= last && found.length < needed; pageNo++) {
+      const body = await page.evaluate(async ({ url, auth, pageNo, size }) => {
+        const res = await fetch(`${url}?user_id=0&page=${pageNo}&status=1&limit=${size}`, { headers: { Authorization: auth } });
+        return res.ok ? res.json() : null;
+      }, { url: CRM_API, auth, pageNo, size: CRM_API_PAGE_SIZE });
+      const rows = body?.results?.data;
+      if (!Array.isArray(rows) || (pageNo === 1 && !rows.length)) return null;
+      last = Number(body.results.last_page) || 1;
+      for (const row of rows) {
+        const id = String(row.id);
+        if (!exclude.has(id) && !found.includes(id) && found.length < needed) found.push(id);
+      }
+    }
+    return found;
+  } catch {
+    return null;
+  }
+}
+
 // The CRM list loads more rows as the page scrolls, so keep scrolling until enough new IDs appear.
 async function listCrmPropertyIds(userId, listUrl, needed, exclude = new Set()) {
   const port = portFor(userId);
@@ -32,10 +63,16 @@ async function listCrmPropertyIds(userId, listUrl, needed, exclude = new Set()) 
   // Reads the CRM list the user already has open, without reloading it; opens one only when none is open.
   const openList = context.pages().find(p => isCrmListUrl(p.url()));
   const page = openList || await context.newPage();
+  // The token the CRM itself sends is only kept in memory, to ask the API below; it is never logged.
+  let auth = null;
+  if (!openList) page.on('request', req => { if (!auth && req.url().startsWith(CRM_API)) auth = req.headers().authorization || null; });
   try {
     if (!openList) {
       await page.goto(listUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
       await page.waitForFunction(() => /ID:\s*\d+/.test(document.body.innerText), null, { timeout: 30000 }).catch(() => {});
+      // A list the user already has open may carry their own filters, so only a list this code opened is read by API.
+      const viaApi = await idsFromCrmApi(page, auth, needed, exclude);
+      if (viaApi) return viaApi;
     }
 
     const found = [], seen = new Set();
@@ -124,4 +161,4 @@ async function readCrmImages(context, id, host = crmHostIn(context)) {
   }
 }
 
-module.exports = { isCrmListUrl, idsFromText, listCrmPropertyIds, fullPhotoUrl, orderCrmPhotos, crmHostIn, readCrmImages, closeOwnPage };
+module.exports = { isCrmListUrl, idsFromText, idsFromCrmApi, listCrmPropertyIds, fullPhotoUrl, orderCrmPhotos, crmHostIn, readCrmImages, closeOwnPage };

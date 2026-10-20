@@ -20,7 +20,7 @@ if (source === target) {
 const from = new Pool({ connectionString: source });
 const to = new Pool({ connectionString: target, ssl: { rejectUnauthorized: false } });
 
-const USER_COLS = ['id', 'username', 'email', 'password_hash', 'whatsapp', 'phone', 'created_at', 'updated_at'];
+const USER_COLS = ['id', 'username', 'email', 'password_hash', 'whatsapp', 'phone', 'video_url', 'created_at', 'updated_at'];
 const INV_COLS = ['user_id', 'property_id', 'title', 'source_url', 'ml_url', 'ml_item_id', 'published_at', 'synced_at', 'updated_at', 'deleted_at'];
 
 async function copyRows(client, table, cols, rows, conflict) {

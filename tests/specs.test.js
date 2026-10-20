@@ -1,6 +1,6 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { deriveOptionalSpecs } = require('../src/browser/publisher');
+const { deriveOptionalSpecs, deriveAmenitySwitches } = require('../src/browser/publisher');
 
 const base = { propertyType: 'Apartamento', title: 'Apartamento en venta en Naco', description: '' };
 
@@ -38,5 +38,43 @@ describe('Optional Mercado Libre specs from Plusval text', () => {
     const { numbers, choices } = deriveOptionalSpecs({ propertyType: 'Casa', title: 'Casa en venta', description: '' });
     assert.deepEqual(numbers, {});
     assert.deepEqual(choices, {});
+  });
+});
+
+describe('Amenity switches from Plusval amenities', () => {
+  const ids = amenities => deriveAmenitySwitches({ amenities }).map(s => s.id).sort();
+
+  test('maps the amenities Mercado Libre has a switch for', () => {
+    assert.deepEqual(ids(['Balcón', 'Cuarto de Servicio', 'Gas Común con Medidor', 'Madera Preciosa']), ['HAS_BALCONY', 'HAS_MAID_ROOM', 'HAS_NATURAL_GAS']);
+  });
+
+  test('ignores accents and case, and keeps each switch once', () => {
+    assert.deepEqual(ids(['PISCINA', 'Gimnasio', 'ascensor', 'Piscina']), ['HAS_GYM', 'HAS_LIFT', 'HAS_SWIMMING_POOL']);
+  });
+
+  test('walking closet is a dressing room, not a closet', () => {
+    assert.deepEqual(ids(['Walking Closet']), ['HAS_DRESSING_ROOM']);
+    assert.deepEqual(ids(['Closets']), ['HAS_CLOSETS']);
+  });
+
+  test('a pre-installation is not air conditioning', () => {
+    assert.deepEqual(ids(['Pre-instalación de aire acondicionado']), []);
+    assert.deepEqual(ids(['Aire acondicionado']), ['HAS_AIR_CONDITIONING']);
+  });
+
+  test('ambiguous or unknown names set nothing', () => {
+    assert.deepEqual(ids(['Lavandería', 'Madera Preciosa']), []);
+    assert.deepEqual(deriveAmenitySwitches({}), []);
+  });
+
+  test('a .5 in the bathrooms turns on the half bath switch', () => {
+    assert.deepEqual(deriveAmenitySwitches({ bathrooms: 2.5 }).map(s => s.id), ['HAS_HALF_BATH']);
+    assert.deepEqual(deriveAmenitySwitches({ bathrooms: 2 }), []);
+    assert.deepEqual(deriveAmenitySwitches({ bathrooms: null }), []);
+  });
+
+  test('reads unit features from the description list, not project-wide ones', () => {
+    const description = 'Distribución:\n• Sala / Comedor\n• Habitación principal con walking closet\n• Área de lavado\n• ½ baño de visitas\n• Lobby climatizado y amueblado\n• Pre-instalación de aire acondicionado';
+    assert.deepEqual(deriveAmenitySwitches({ description }).map(s => s.id).sort(), ['HAS_DINNING_ROOM', 'HAS_DRESSING_ROOM', 'HAS_HALF_BATH', 'HAS_LAUNDRY']);
   });
 });

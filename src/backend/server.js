@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const express = require('express');
 const httpProxy = require('http-proxy');
 const chrome = require('../browser/chrome');
-const { publishProperty } = require('../browser/publisher');
+const { publishProperty, prewarmListing } = require('../browser/publisher');
 const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./services/scraper');
 const { checkAvailability } = require('./services/availability');
 const { pauseListing, deleteListing, mlCodeFromUrl, readActiveListings, readListingDescription, openListingSession } = require('../browser/listings');
@@ -16,6 +16,7 @@ const registry = require('./registry');
 const { recordError, resolveErrors } = require('./publish-errors');
 
 const auth = require('./auth');
+const { normalizeVideoUrl } = require('./video-url');
 
 const { corsMiddleware } = require('./cors');
 
@@ -34,7 +35,7 @@ app.use((req, res, next) => {
 
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
-const PUBLIC_PATHS = ['/login.html', '/api/login', '/api/register', '/api/logout', '/healthz'];
+const PUBLIC_PATHS = ['/login.html', '/tokens.css', '/styles-improved.css', '/api/login', '/api/register', '/api/logout', '/healthz'];
 app.use((req, res, next) => {
   if (PUBLIC_PATHS.includes(req.path) || req.path.startsWith('/legal/') || auth.currentUser(req)) return next();
   if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Inicia sesión para continuar' });
@@ -79,7 +80,8 @@ app.get('/api/session', async (req, res) => {
     user: profile?.username || String(user),
     userId: user,
     phone: profile?.phone || '',
-    whatsapp: profile?.whatsapp || ''
+    whatsapp: profile?.whatsapp || '',
+    video: profile?.video_url || ''
   });
 });
 
@@ -87,7 +89,7 @@ app.get('/api/profile', async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'Tu sesión venció. Entra de nuevo.' });
   const profile = await auth.getUserProfile(user);
-  res.json({ phone: profile?.phone || '', whatsapp: profile?.whatsapp || '' });
+  res.json({ phone: profile?.phone || '', whatsapp: profile?.whatsapp || '', video: profile?.video_url || '' });
 });
 
 app.post('/api/profile', async (req, res) => {
@@ -95,7 +97,9 @@ app.post('/api/profile', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'Tu sesión venció. Entra de nuevo.' });
   const phone = String(req.body?.phone || '').trim();
   const whatsapp = String(req.body?.whatsapp || '').trim();
-  if (await auth.saveUserProfile(user, phone, whatsapp)) {
+  const video = normalizeVideoUrl(req.body?.video);
+  if (video === null) return res.status(400).json({ error: 'Pega un enlace de YouTube o Matterport que empiece con https:// y tenga máximo 120 caracteres' });
+  if (await auth.saveUserProfile(user, phone, whatsapp, video)) {
     res.json({ ok: true });
   } else {
     res.status(500).json({ error: 'No pudimos guardar tu perfil. Intenta de nuevo.' });
@@ -341,7 +345,15 @@ app.post('/api/ml/batch', async (req, res) => {
         const property = await scrapeProperty(`https://plusval.com.do/propiedad/${id}`);
         send({ type: 'item-info', index, id, title: property.title });
         // Check again once the queue is ours: a stop pressed while waiting (scrape, another user's run) must not publish.
-        const result = await registry.exclusive(() => (stopped || cancelled) ? { published: false, haltedBeforePublish: true } : publishProperty(property, progress => send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total }), userProfile, chrome.portFor(user), { resume }));
+        const result = await registry.exclusive(() => {
+          if (stopped || cancelled) return { published: false, haltedBeforePublish: true };
+          // Once this form has its own address (Ubicación), open the next property's form in a spare tab.
+          let warming = index >= plan.ids.length - 1;
+          return publishProperty(property, progress => {
+            send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total });
+            if (!warming && progress.stage === 'Ubicación') { warming = true; prewarmListing(chrome.portFor(user)); }
+          }, userProfile, chrome.portFor(user), { resume });
+        });
         if (result.haltedBeforePublish) return { haltedBeforePublish: true };
         if (!result.published) return { ok: false, message: result.message, choice: result.choice, resume: result.resume };
         try {
@@ -417,7 +429,11 @@ app.post('/api/ml/batch', async (req, res) => {
 
 const statusOf = check => (check.available === true ? 'available' : check.available === false ? 'unavailable' : 'unknown');
 
-// Checks every published property still exists on Plusval, one at a time, and streams the result.
+// Plusval answers in about a second per property, so a few checks run at once instead of one after another.
+// Kept modest so Plusval is not hammered; VALIDATE_CONCURRENCY changes it.
+const VALIDATE_CONCURRENCY = Math.max(1, Number(process.env.VALIDATE_CONCURRENCY) || 8);
+
+// Checks every published property still exists on Plusval, a few at a time, and streams each result as it lands.
 app.post('/api/inventory/validate', async (req, res) => {
   const user = auth.currentUser(req);
   const inventory = await registry.getUserInventory(user);
@@ -425,16 +441,20 @@ app.post('/api/inventory/validate', async (req, res) => {
   let cancelled = false;
   res.on('close', () => { cancelled = !res.writableFinished; });
   send({ type: 'start', total: inventory.length });
-  let unavailable = 0, unknown = 0;
-  for (const [index, row] of inventory.entries()) {
-    if (cancelled) break;
-    const check = await checkAvailability(row.property_id);
-    await registry.markValidation(user, row.property_id, statusOf(check));
-    if (check.available === false) unavailable++;
-    if (check.available === null) unknown++;
-    send({ type: 'item', index, id: String(row.property_id), title: row.title, mlUrl: row.ml_url, ...check });
-    if (index < inventory.length - 1) await new Promise(r => setTimeout(r, 300));
-  }
+  let unavailable = 0, unknown = 0, checked = 0, next = 0;
+  // Each worker takes the next property until none are left; results arrive out of order, so progress is a count.
+  const worker = async () => {
+    while (!cancelled && next < inventory.length) {
+      const row = inventory[next++];
+      const check = await checkAvailability(row.property_id);
+      await registry.markValidation(user, row.property_id, statusOf(check));
+      if (check.available === false) unavailable++;
+      if (check.available === null) unknown++;
+      checked++;
+      send({ type: 'item', checked, id: String(row.property_id), title: row.title, mlUrl: row.ml_url, ...check });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(VALIDATE_CONCURRENCY, inventory.length) }, worker));
   send({ type: 'done', total: inventory.length, unavailable, unknown, cancelled });
   res.end();
 });
@@ -564,6 +584,7 @@ app.get('/api/inventory', async (req, res) => {
   const items = inventory.map(row => ({
     id: row.property_id,
     title: row.title,
+    mlItemId: row.ml_item_id,
     publishedAt: row.published_at,
     mlUrl: row.ml_url,
     plusvalStatus: row.plusval_status,

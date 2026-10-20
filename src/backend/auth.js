@@ -128,7 +128,7 @@ async function createUser(username, password, whatsapp = null) {
 
 async function getUserProfile(userId) {
   try {
-    const result = await db.query('SELECT username, phone, whatsapp FROM users WHERE id = $1', [userId]);
+    const result = await db.query('SELECT username, phone, whatsapp, video_url FROM users WHERE id = $1', [userId]);
     return result.rows[0] || null;
   } catch (err) {
     console.error('Get profile error:', err.message);
@@ -136,9 +136,9 @@ async function getUserProfile(userId) {
   }
 }
 
-async function saveUserProfile(userId, phone, whatsapp) {
+async function saveUserProfile(userId, phone, whatsapp, videoUrl = '') {
   try {
-    await db.query('UPDATE users SET phone = $1, whatsapp = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3', [phone, whatsapp, userId]);
+    await db.query('UPDATE users SET phone = $1, whatsapp = $2, video_url = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4', [phone, whatsapp, videoUrl || null, userId]);
     return true;
   } catch (err) {
     console.error('Save profile error:', err.message);

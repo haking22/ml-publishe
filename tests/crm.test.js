@@ -1,6 +1,6 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { isCrmListUrl, idsFromText, fullPhotoUrl, orderCrmPhotos, crmHostIn, readCrmImages } = require('../src/browser/crm');
+const { isCrmListUrl, idsFromText, idsFromCrmApi, fullPhotoUrl, orderCrmPhotos, crmHostIn, readCrmImages } = require('../src/browser/crm');
 const { photoCandidates } = require('../src/browser/publisher');
 
 // A browser context stub: pages reports the open URLs; newPage returns a page that records what it was asked to do.
@@ -125,5 +125,44 @@ describe('IDs from CRM listing text', () => {
 
   test('returns nothing when the text has no IDs', () => {
     assert.deepEqual(idsFromText('Bienvenido a nuestro CRM'), []);
+  });
+});
+
+describe('Reading the new IDs from the CRM API', () => {
+  // A page stub whose evaluate answers like the CRM API: pages is the list of rows per API page.
+  const apiPage = pages => {
+    const asked = [];
+    return {
+      asked,
+      evaluate: async (_fn, { pageNo }) => {
+        asked.push(pageNo);
+        const rows = pages[pageNo - 1];
+        return rows ? { results: { data: rows.map(id => ({ id })), last_page: pages.length } } : null;
+      }
+    };
+  };
+
+  test('skips what is already published and stops once it has enough', async () => {
+    const page = apiPage([[10, 9, 8, 7], [6, 5]]);
+    assert.deepEqual(await idsFromCrmApi(page, 'token', 2, new Set(['9'])), ['10', '8']);
+    assert.deepEqual(page.asked, [1], 'the second API page is not needed');
+  });
+
+  test('asks the next API page when the first one is not enough', async () => {
+    const page = apiPage([[3, 2], [1, 0]]);
+    assert.deepEqual(await idsFromCrmApi(page, 'token', 3, new Set(['2'])), ['3', '1', '0']);
+    assert.deepEqual(page.asked, [1, 2]);
+  });
+
+  test('gives back what exists when the list ends before enough are found', async () => {
+    assert.deepEqual(await idsFromCrmApi(apiPage([[2, 1]]), 'token', 5, new Set()), ['2', '1']);
+  });
+
+  test('returns null, so the page is scrolled instead, when the API cannot be used', async () => {
+    assert.equal(await idsFromCrmApi(apiPage([[1]]), null, 1, new Set()), null, 'no token');
+    assert.equal(await idsFromCrmApi(apiPage([[]]), 'token', 1, new Set()), null, 'empty first page');
+    assert.equal(await idsFromCrmApi(apiPage([]), 'token', 1, new Set()), null, 'error answer');
+    const broken = { evaluate: async () => { throw new Error('boom'); } };
+    assert.equal(await idsFromCrmApi(broken, 'token', 1, new Set()), null, 'evaluate throws');
   });
 });

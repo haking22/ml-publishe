@@ -14,6 +14,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700;800&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/styles-improved.css">
 </head>
 <body>
@@ -67,6 +68,10 @@
   </section>
 
   <section id="inventory" role="tabpanel" aria-labelledby="tabInventory" hidden>
+    <div class="inventory-search">
+      <label for="inventorySearch">Buscar en el inventario</label>
+      <input type="search" id="inventorySearch" placeholder="Nombre, tipo, ID de Plusval o ID de Mercado Libre" autocomplete="off">
+    </div>
     <div id="inventoryContent"></div>
   </section>
 
@@ -402,8 +407,8 @@ async function validateInventory() {
         list.append(el('li', {}, el('strong', { textContent: evt.title || `Propiedad ${evt.id}` }),
           el('span', { className: `state ${kind}`, textContent: state }),
           evt.available === false ? el('span', { className: 'muted', textContent: evt.reason }) : null));
-        status.textContent = `Revisadas ${evt.index + 1}`;
-        meter.value = evt.index + 1;
+        status.textContent = `Revisadas ${evt.checked}`;
+        meter.value = evt.checked;
       }
       if (evt.type === 'done') {
         status.textContent = `Listo: ${evt.total} revisadas, ${evt.unavailable} no disponibles, ${evt.unknown} sin comprobar`;
@@ -437,18 +442,18 @@ async function listingAction(btn, path, item, question) {
   }
 }
 
-const dash = () => el('span', { className: 'muted', textContent: '—' });
+const muted = text => el('span', { className: 'muted', textContent: text });
 const shortDate = value => new Date(value).toLocaleDateString('es-DO');
 
 // Each action is its own cell, so the user always knows which column does what.
 function pauseCell(item) {
-  if (item.plusvalStatus !== 'unavailable' || item.pausedAt) return dash();
+  if (item.plusvalStatus !== 'unavailable' || item.pausedAt) return muted('No aplica');
   return el('button', { type: 'button', className: 'action-btn', textContent: 'Pausar', 'aria-label': `Pausar ${item.title}`,
     onclick: e => listingAction(e.currentTarget, '/api/listings/pause', item, `¿Pausar "${item.title}" en Mercado Libre?\n\nYa no aparece disponible en Plusval. Podrás reactivarla después desde Mercado Libre.`) });
 }
 
 function deleteCell(item) {
-  if (item.plusvalStatus !== 'unavailable' || !item.pausedAt) return dash();
+  if (item.plusvalStatus !== 'unavailable' || !item.pausedAt) return muted('No aplica');
   return el('button', { type: 'button', className: 'action-btn danger', textContent: 'Eliminar', 'aria-label': `Eliminar ${item.title}`,
     onclick: e => listingAction(e.currentTarget, '/api/listings/delete', item, `¿Eliminar "${item.title}" de Mercado Libre?\n\nEsta acción no se puede deshacer.`) });
 }
@@ -456,23 +461,24 @@ function deleteCell(item) {
 // One row per published property. Plusval status is only known after a validation run.
 function inventoryTable(items) {
   // The Plusval state decides the next step, so it sits right after the title.
-  const heads = ['Propiedad', 'Plusval', 'Publicada', 'Última validación', 'En Mercado Libre', 'Enlace', 'Pausar', 'Eliminar'];
+  const heads = ['Propiedad', 'Plusval', 'Publicada', 'Última validación', 'En Mercado Libre', 'Enlaces', 'Pausar', 'Eliminar'];
   const head = el('thead', {}, el('tr', {}, ...heads.map(text => el('th', { scope: 'col', textContent: text }))));
   const body = el('tbody', {}, ...items.map(item => {
     const plusval = item.plusvalStatus === 'unavailable'
       ? el('span', { className: 'state err', textContent: 'No disponible' })
       : item.lastValidatedAt ? el('span', { className: 'state ok', textContent: 'Disponible' }) : el('span', { className: 'muted', textContent: 'Sin validar' });
-    const mlState = item.pausedAt ? el('span', { className: 'state', textContent: 'Pausada' }) : dash();
-    const link = /^https:\/\//.test(item.mlUrl || '')
-      ? el('a', { href: item.mlUrl, target: '_blank', rel: 'noopener', textContent: 'Ver', 'aria-label': `Ver anuncio: ${item.title}` })
-      : dash();
+    const mlState = item.pausedAt ? el('span', { className: 'state', textContent: 'Pausada' }) : muted('Activa');
+    const mlLink = /^https:\/\//.test(item.mlUrl || '')
+      ? el('a', { href: item.mlUrl, target: '_blank', rel: 'noopener', textContent: 'Mercado Libre', 'aria-label': `Ver anuncio en Mercado Libre: ${item.title}` })
+      : muted('Sin enlace ML');
+    const plusvalLink = el('a', { href: `https://plusval.com.do/propiedad/${encodeURIComponent(item.id)}`, target: '_blank', rel: 'noopener', textContent: 'Plusval', 'aria-label': `Ver propiedad en Plusval: ${item.title}` });
     return el('tr', {},
       el('th', { scope: 'row', textContent: item.title }),
       el('td', {}, plusval),
       el('td', { textContent: shortDate(item.publishedAt) }),
-      el('td', { textContent: item.lastValidatedAt ? shortDate(item.lastValidatedAt) : '—' }),
+      el('td', { textContent: item.lastValidatedAt ? shortDate(item.lastValidatedAt) : 'Sin validar' }),
       el('td', {}, mlState),
-      el('td', {}, link),
+      el('td', {}, plusvalLink, ' · ', mlLink),
       el('td', {}, pauseCell(item)),
       el('td', {}, deleteCell(item)));
   }));
@@ -484,8 +490,12 @@ function inventoryTable(items) {
 
 // Needs a look: not checked yet, or Plusval says it is gone. Everything else is only noise on this screen.
 const needsReview = item => item.plusvalStatus === 'unavailable' || !item.lastValidatedAt;
+// The type is not stored on its own: the title starts with it ("Apartamento en venta…"), so the title covers it.
+const matchesInventory = (item, query) => [item.title, item.id, item.mlItemId, item.mlUrl]
+  .some(value => String(value || '').toLowerCase().includes(query));
 let showAllInventory = false;
 let inventoryPage = 1;
+let inventoryQuery = '';
 // What the last validation showed, and whether the table was loaded, so switching tabs keeps the results.
 let inventoryExtra = [];
 let inventoryLoaded = false;
@@ -513,7 +523,9 @@ async function loadInventory(extra = inventoryExtra) {
         el('h3', { textContent: `Alerta: ${gone.length} ${gone.length === 1 ? 'propiedad ya no está' : 'propiedades ya no están'} en Plusval` }),
         el('ul', {}, ...gone.map(i => el('li', { textContent: i.title || `Propiedad ${i.id}` }))),
         el('p', { textContent: 'Cada una tiene su botón para pausarla en Mercado Libre en la lista de abajo.' })) : null);
-    const all = showAllInventory ? data.items : review;
+    // A search looks through every property, not only the ones that need review.
+    const query = inventoryQuery.trim().toLowerCase();
+    const all = query ? data.items.filter(item => matchesInventory(item, query)) : showAllInventory ? data.items : review;
     const pages = Math.max(1, Math.ceil(all.length / INVENTORY_PAGE_SIZE));
     inventoryPage = Math.min(Math.max(1, inventoryPage), pages);
     const start = (inventoryPage - 1) * INVENTORY_PAGE_SIZE;
@@ -538,12 +550,19 @@ async function loadInventory(extra = inventoryExtra) {
           `Por revisar: `, el('strong', { textContent: String(review.length) }), ` de ${data.count} publicadas. `, toggle),
         visible.length
           ? inventoryTable(visible)
-          : el('p', { className: 'muted', textContent: 'Nada por revisar. Todas las publicadas están validadas y disponibles en Plusval.' }),
+          : el('p', { className: 'muted', textContent: query ? 'Ninguna propiedad coincide con la búsqueda.' : 'Nada por revisar. Todas las publicadas están validadas y disponibles en Plusval.' }),
         pager));
   } catch (err) {
     content.replaceChildren(el('p', { className: 'err-text', textContent: `Error: ${err.message}` }));
   }
 }
+
+// Typing reloads the inventory after a short pause, so a fast typist does not send a request per key.
+let inventorySearchTimer = null;
+$('#inventorySearch').addEventListener('input', e => {
+  clearTimeout(inventorySearchTimer);
+  inventorySearchTimer = setTimeout(() => { inventoryQuery = e.target.value; inventoryPage = 1; loadInventory(); }, 200);
+});
 
 const countLabel = n => `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}`;
 if ('serviceWorker' in navigator) {

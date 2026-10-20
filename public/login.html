@@ -15,33 +15,28 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/tokens.css">
 <style>
-  :root {
-    --coralina: #E8EBE4; --papel: #FBFCF9; --caoba: #2E1D15; --caoba-suave: #6E5A4E; --mar: #0B6B6A; --mar-texto: #FFFFFF;
-    --linea: #D5D9CF; --error: #A3261C; --error-fondo: #F7E6E3;
-    --font: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --coralina: #1C1310; --papel: #271C17; --caoba: #EFE7E0; --caoba-suave: #B3A398; --mar: #5DBAB4; --mar-texto: #10201F;
-      --linea: #3D2F28; --error: #F0A196; --error-fondo: #3A201B; }
-  }
   * { box-sizing: border-box; }
-  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; background: var(--coralina); color: var(--caoba);
-    font: 16px/1.5 var(--font); padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
-  main { width: min(400px, 100%); }
-  form { background: var(--papel); border-radius: 14px; padding: clamp(20px, 6vw, 32px); }
-  h1 { font-size: 24px; font-weight: 800; margin: 0 0 4px; letter-spacing: -0.01em; }
-  .lead { margin: 0 0 24px; color: var(--caoba-suave); }
-  label { display: block; font-weight: 600; margin: 0 0 6px; }
-  input { width: 100%; min-height: 52px; padding: 12px 14px; margin-bottom: 16px; font: inherit; color: var(--caoba);
-    background: var(--coralina); border: 1.5px solid var(--linea); border-radius: 10px; }
-  button { width: 100%; min-height: 52px; font: 600 16px var(--font); color: var(--mar-texto); background: var(--mar); border: 0; border-radius: 10px; cursor: pointer; }
-  button:disabled { opacity: .6; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; background: var(--papel); color: var(--caoba);
+    font: 16px/1.5 var(--font); padding: max(24px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+  main { width: min(380px, 100%); }
+  form { padding: 0; }
+  form + form { margin-top: 0; }
+  h1 { font: 600 34px/1.15 var(--display); letter-spacing: -0.015em; margin: 0 0 8px; }
+  .lead { margin: 0 0 28px; padding-bottom: 24px; border-bottom: 1px solid var(--linea); color: var(--caoba-suave); font-size: 15px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin: 0 0 6px; }
+  input { width: 100%; min-height: 52px; padding: 12px 14px; margin-bottom: 20px; font: inherit; color: var(--caoba);
+    background: var(--coralina); border: 1px solid var(--control); border-radius: 6px; }
+  input:focus { outline: none; border-color: var(--mar); box-shadow: 0 0 0 3px var(--mar-light); }
+  button { width: 100%; min-height: 52px; font: 600 16px var(--font); color: var(--mar-texto); background: var(--mar); border: 0; border-radius: 6px; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: progress; }
   :focus-visible { outline: 3px solid var(--mar); outline-offset: 2px; }
-  .error { margin: 0 0 16px; padding: 10px 12px; border-radius: 10px; background: var(--error-fondo); color: var(--error); font-size: 15px; }
-  .legal { margin: 16px 0 0; text-align: center; font-size: 13px; color: var(--caoba-suave); }
+  .error { margin: 0 0 20px; padding: 12px 14px; border-radius: 6px; background: var(--error-fondo); color: var(--error); font-size: 15px; }
+  .legal { margin: 32px 0 0; text-align: center; font-size: 13px; color: var(--caoba-suave); }
   .legal a { color: var(--caoba-suave); }
-  .link-btn { display: block; width: 100%; min-height: 44px; margin-top: 12px; background: none; border: none; color: var(--mar); text-decoration: underline; font: inherit; cursor: pointer; }
+  .legal.hint { margin: -12px 0 20px; text-align: left; }
+  .link-btn { display: block; width: 100%; min-height: 44px; margin-top: 12px; background: none; border: none; color: var(--mar); text-decoration: underline; text-underline-offset: 3px; font: inherit; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -57,7 +52,7 @@
     <div id="registerFields" hidden>
       <label for="password2">Repetir contraseña</label>
       <input id="password2" name="password2" type="password" autocomplete="new-password">
-      <p class="legal" style="margin-top:0">Mínimo 10 caracteres.</p>
+      <p class="legal hint">Mínimo 10 caracteres.</p>
     </div>
     <button type="submit" id="submit">Entrar</button>
     <button type="button" id="toggleMode" class="link-btn">Crear cuenta nueva</button>
@@ -70,6 +65,9 @@
     <input id="phone" name="phone" type="tel" placeholder="Tu número con código de país" autocomplete="tel">
     <label for="whatsapp">WhatsApp</label>
     <input id="whatsapp" name="whatsapp" type="tel" placeholder="Tu número con código de país" autocomplete="tel">
+    <label for="video">Video (opcional)</label>
+    <input id="video" name="video" type="url" placeholder="Enlace de YouTube o Matterport" autocomplete="url">
+    <p class="legal hint">Se agrega a todas tus publicaciones. Déjalo vacío si no usas video.</p>
     <button type="submit" id="profileSubmit">Guardar y continuar</button>
   </form>
   <p class="legal"><a href="/legal/terminos.html">Términos</a>&ensp;&ensp;<a href="/legal/privacidad.html">Privacidad</a></p>
@@ -129,13 +127,14 @@ loginForm.addEventListener('submit', async e => {
 
     // Obtener el perfil actual para pre-llenar
     const profileRes = await fetch('/api/profile', { credentials: 'include' });
-    const profileData = profileRes.ok ? await profileRes.json() : { phone: '', whatsapp: '' };
+    const profileData = profileRes.ok ? await profileRes.json() : { phone: '', whatsapp: '', video: '' };
 
     // Mostrar formulario de perfil
     loginForm.hidden = true;
     profileForm.hidden = false;
     document.getElementById('phone').value = profileData.phone || '';
     document.getElementById('whatsapp').value = profileData.whatsapp || '';
+    document.getElementById('video').value = profileData.video || '';
     document.getElementById('phone').focus();
   } catch (err) {
     loginError.textContent = err.message;
@@ -159,7 +158,8 @@ profileForm.addEventListener('submit', async e => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         phone: document.getElementById('phone').value.trim(),
-        whatsapp: document.getElementById('whatsapp').value.trim()
+        whatsapp: document.getElementById('whatsapp').value.trim(),
+        video: document.getElementById('video').value.trim()
       }),
       credentials: 'include'
     });

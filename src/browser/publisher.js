@@ -4,6 +4,7 @@ const path = require('node:path');
 const sharp = require('sharp');
 const { connect } = require('./chrome');
 const { readCrmImages } = require('./crm');
+const { buildTitle } = require('../backend/services/title');
 
 const CATEGORY_FOR_TYPE = {
   Apartamento: 'Apartamentos', Penthouse: 'Apartamentos', Casa: 'Casas', Villa: 'Casas',
@@ -40,6 +41,7 @@ const TASK_LABELS = {
   secondary_tech_specs_task: 'Características',
   title_task: 'Título',
   description_task: 'Descripción',
+  video_task: 'Video',
   composited_prices_task: 'Precio',
   sellerContact_task: 'Contacto'
 };
@@ -147,7 +149,13 @@ async function confirmTask(page, task, label) {
     throw err;
   }
   await btn.click();
-  await page.waitForTimeout(1000);
+  await settled(btn);
+}
+
+// Waits for `locator` to disappear (the step closed or the dialog went away) instead of a fixed pause.
+// Never longer than `max` ms, which is the pause it replaces, and never throws.
+async function settled(locator, max = 1000) {
+  await locator.waitFor({ state: 'hidden', timeout: max }).catch(() => {});
 }
 
 async function pickFromDialog(page, trigger, text) {
@@ -159,12 +167,12 @@ async function pickFromDialog(page, trigger, text) {
   const dialog = page.locator(`[id="${await btn.getAttribute('aria-controls')}"]`);
   await dialog.waitFor();
   const search = dialog.locator('input').first();
-  if (await search.count()) await search.pressSequentially(text, { delay: 60 });
-  await page.waitForTimeout(400);
+  if (await search.count()) await search.fill(text);
   const match = dialog.getByText(text, { exact: true }).first();
+  await match.waitFor({ timeout: 400 }).catch(() => {});
   if (await match.count()) {
     await match.click();
-    await page.waitForTimeout(600);
+    await settled(dialog, 600);
     return true;
   }
   if (await search.count()) await search.fill('');
@@ -172,7 +180,7 @@ async function pickFromDialog(page, trigger, text) {
   const options = (await dialog.innerText()).split('\n').map(s => s.trim()).filter(s => s && s !== 'Buscar' && s !== 'No hay resultados');
   if (options.length === 1) {
     await dialog.getByText(options[0], { exact: true }).first().click();
-    await page.waitForTimeout(600);
+    await settled(dialog, 600);
     return true;
   }
   await page.keyboard.press('Escape');
@@ -211,7 +219,7 @@ async function pickLoose(page, trigger, wanted) {
   const dialog = page.locator(`[id="${await btn.getAttribute('aria-controls')}"]`);
   await dialog.waitFor();
   const search = dialog.locator('input').first();
-  if (await search.count()) await search.pressSequentially(wanted, { delay: 60 });
+  if (await search.count()) await search.fill(wanted);
   await page.waitForTimeout(400);
   let options = await readDialogOptions(dialog);
   let pick = chooseOption(options, wanted);
@@ -291,29 +299,27 @@ async function continueBlocked(page, task, patienceMs = 8000) {
 }
 
 async function startNewListing(page) {
-  lastChoice = null;
   await page.goto('https://www.mercadolibre.com.do/syi/core/list', { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1500);
   const resume = page.getByText('Iniciar nueva publicación');
+  const inmuebles = page.getByText('Inmuebles', { exact: true }).first();
+  // Either the "start a new listing" prompt or the category list shows first; a login page shows neither.
+  await Promise.race([resume.waitFor({ timeout: 1500 }), inmuebles.waitFor({ timeout: 1500 })]).catch(() => {});
   if (await resume.count()) {
     await resume.click();
-    await page.waitForTimeout(1000);
+    await inmuebles.waitFor({ timeout: 1000 }).catch(() => {});
   }
   if (page.url().includes('/login')) throw new StopError('La sesión de Mercado Libre expiró. Vuelve a entrar en Chrome.');
-  await page.getByText('Inmuebles', { exact: true }).first().click();
+  await inmuebles.click();
   await page.waitForURL(/publicar-inmueble/, { timeout: 20000 });
-  await page.waitForTimeout(600);
 }
 
 async function chooseCategory(page, property) {
   const category = CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
   await page.getByText(category, { exact: true }).first().click();
-  await page.waitForTimeout(600);
   await page.getByText(property.operation || 'Venta', { exact: true }).first().click();
-  await page.waitForTimeout(600);
   await page.getByRole('button', { name: 'Confirmar' }).click();
   await page.waitForURL(/list-step-one/, { timeout: 20000 });
-  await page.waitForTimeout(1000);
+  await page.locator('#location_task').waitFor({ timeout: 5000 }).catch(() => {});
   return category;
 }
 
@@ -386,7 +392,7 @@ async function fillLocation(page, property, chosenAddress = null) {
   for (const query of queries.filter(Boolean)) {
     await input.click();
     await input.fill('');
-    await input.pressSequentially(query, { delay: 60 });
+    await input.fill(query);
     try {
       await options.first().waitFor({ timeout: 6000 });
     } catch {
@@ -484,7 +490,7 @@ async function uploadPhotos(page, property) {
   const btn = page.locator('#task-footer__primary-button--picture_uploader_task');
   if (!(await btn.isDisabled())) {
     await btn.click();
-    await page.waitForTimeout(1000);
+    await settled(btn);
   }
   return files.length;
 }
@@ -557,6 +563,83 @@ async function fillOptionalSpecs(page, P, property) {
   }
 }
 
+// Amenities Plusval lists, mapped to the Sí/No switches under "Otras características" (id, group on screen).
+// Anything not listed stays unset; ambiguous names (lavandería, gas común con medidor) are left out on purpose.
+const AMENITY_SWITCHES = [
+  [/\bbalcon\b/, 'HAS_BALCONY', 'Ambientes'],
+  [/\b(cuarto|habitacion|dependencia) de servicio\b/, 'HAS_MAID_ROOM', 'Ambientes'],
+  [/\b(piscina|pool)\b/, 'HAS_SWIMMING_POOL', 'Ambientes'],
+  [/\bjacuzzi\b/, 'HAS_JACUZZI', 'Ambientes'],
+  [/\bterraza\b/, 'HAS_TERRACE', 'Ambientes'],
+  [/\bjardin\b/, 'HAS_GARDEN', 'Ambientes'],
+  [/\bpatio\b/, 'HAS_PATIO', 'Ambientes'],
+  [/\b(parrilla|bbq|barbacoa)\b/, 'HAS_GRILL', 'Ambientes'],
+  [/\b(vestidor|walking closet)\b/, 'HAS_DRESSING_ROOM', 'Ambientes'],
+  [/^(?!.*walking).*\bclosets?\b/, 'HAS_CLOSETS', 'Ambientes'],
+  [/\broof garden\b/, 'HAS_ROOF_GARDEN', 'Otros'],
+  [/\b(gimnasio|gym)\b/, 'HAS_GYM', 'Comodidades y equipamiento'],
+  [/\b(ascensor|elevador)\b/, 'HAS_LIFT', 'Comodidades y equipamiento'],
+  [/\bsauna\b/, 'HAS_SAUNA', 'Comodidades y equipamiento'],
+  [/\bchimenea\b/, 'HAS_INDOOR_FIREPLACE', 'Comodidades y equipamiento'],
+  [/\b(recepcion|lobby)\b/, 'HAS_FRONT_DESK', 'Comodidades y equipamiento'],
+  [/\barea de cine\b/, 'HAS_CINEMA_HALL', 'Comodidades y equipamiento'],
+  [/\b(area de juegos infantiles|parque infantil)\b/, 'HAS_PLAYGROUND', 'Comodidades y equipamiento'],
+  [/\b(area verde|areas verdes)\b/, 'WITH_GREEN_AREA', 'Comodidades y equipamiento'],
+  [/\bcancha de tenis\b/, 'HAS_TENNIS_COURT', 'Comodidades y equipamiento'],
+  [/\bcancha de (basquetbol|baloncesto|basket)\b/, 'HAS_BASKETBALL_COURT', 'Comodidades y equipamiento'],
+  [/\bcancha de paddle\b/, 'HAS_PADDLE_COURT', 'Comodidades y equipamiento'],
+  [/\bcanchas? de usos multiples\b/, 'HAS_MULTIPLE_USE_COURT', 'Comodidades y equipamiento'],
+  [/\bcancha de futbol\b/, 'WITH_SOCCER_FIELD', 'Comodidades y equipamiento'],
+  [/\bgas (comun|natural)\b/, 'HAS_NATURAL_GAS', 'Servicios'],
+  [/\bcisterna\b/, 'HAS_CISTERN', 'Servicios'],
+  [/\b(planta electrica|generador|grupo electrogeno)\b/, 'HAS_ELECTRIC_GENERATOR', 'Servicios'],
+  [/^(?!.*(\bpre|instalacion)).*\baire acondicionado\b/, 'HAS_AIR_CONDITIONING', 'Servicios'],
+  [/\bsalon de fiestas\b|\bsalon de eventos\b/, 'HAS_PARTY_ROOM', 'Espacios comunes'],
+  [/\bsalon de usos multiples\b/, 'HAS_MULTIPURPOSE_ROOM', 'Espacios comunes'],
+  [/\b(amoblado|amueblado)\b/, 'FURNISHED', 'Condiciones especiales'],
+  [/\b(admite mascotas|pet friendly)\b/, 'IS_SUITABLE_FOR_PETS', 'Condiciones especiales']
+];
+
+// Unit features that Plusval only states in the description's "Distribución" list. Project-wide items (lobby, gas) stay out.
+const DESCRIPTION_SWITCHES = [
+  [/\b(walking closet|vestidor)\b/, 'HAS_DRESSING_ROOM', 'Ambientes'],
+  [/\bcomedor\b/, 'HAS_DINNING_ROOM', 'Ambientes'],
+  [/\barea de lavado\b/, 'HAS_LAUNDRY', 'Ambientes'],
+  [/\b(bano de visitas|medio bano)\b/, 'HAS_HALF_BATH', 'Ambientes']
+];
+
+function deriveAmenitySwitches(property) {
+  const found = new Map();
+  const description = normalizeText(property.description);
+  for (const [pattern, id, group] of DESCRIPTION_SWITCHES) if (pattern.test(description)) found.set(id, group);
+  for (const name of property.amenities || []) {
+    const text = normalizeText(name);
+    for (const [pattern, id, group] of AMENITY_SWITCHES) if (pattern.test(text)) found.set(id, group);
+  }
+  // Plusval writes a half bath as x.5 (2.5 = 2 full + 1 half); Baños only takes the full ones.
+  if (Number(property.bathrooms) % 1 === 0.5) found.set('HAS_HALF_BATH', 'Ambientes');
+  return [...found].map(([id, group]) => ({ id, group }));
+}
+
+async function fillAmenitySwitches(page, property) {
+  const opened = new Set();
+  for (const { id, group } of deriveAmenitySwitches(property)) {
+    try {
+      const yes = page.locator(`label[for="${id}_yes"]`);
+      if (!(await yes.count()) || !(await yes.isVisible())) {
+        if (!opened.has(group)) {
+          await page.getByRole('button', { name: group, exact: true }).first().click();
+          opened.add(group);
+          await page.waitForTimeout(500);
+        }
+      }
+      if (await yes.count()) await yes.click();
+    } catch (err) {
+      console.warn(`Característica ${id} omitida: ${err.message.split('\n')[0]}`);
+    }
+  }
+}
+
 async function fillSpecs(page, property) {
   const P = 'secondary_tech_specs_task';
   const known = property.propertyType === 'Solar' ? {} : {
@@ -579,32 +662,48 @@ async function fillSpecs(page, property) {
     await input.press('Tab');
   }
   await fillOptionalSpecs(page, P, property);
+  await fillAmenitySwitches(page, property);
   await confirmTask(page, P, 'Características');
 }
 
 async function goToPricing(page) {
   await page.getByText('Ir al siguiente paso').click();
   await page.waitForURL(/list-step-two/, { timeout: 20000 });
-  await page.waitForTimeout(1000);
+  await page.locator('input[id^="price__input"]').first().waitFor({ timeout: 3000 }).catch(() => {});
 }
 
 async function fillDescription(page, property) {
   const description = page.locator('#description_input');
   if (!(await description.isVisible().catch(() => false))) {
     await page.getByText('Descripción', { exact: true }).first().click();
-    await page.waitForTimeout(600);
+    await description.waitFor({ timeout: 600 }).catch(() => {});
   }
   await inspector?.(page, 'Descripción');
   await description.fill(`${property.description}\n\nID: ${property.id}`);
   await confirmTask(page, 'description_task', 'Descripción');
+  await fillVideo(page, property.videoUrl);
   await goToPricing(page);
+}
+
+// The profile's YouTube/Matterport link goes into every listing; without one the optional Video section stays closed.
+async function fillVideo(page, url) {
+  if (!url) return;
+  const input = page.locator('#task-content-video_task input');
+  if (!(await input.isVisible().catch(() => false))) {
+    await page.getByText('Video', { exact: true }).first().click();
+    await input.waitFor({ timeout: 600 }).catch(() => {});
+  }
+  await input.fill(url);
+  await input.press('Tab');
+  await inspector?.(page, 'Video');
+  await confirmTask(page, 'video_task', 'Video');
 }
 
 async function fillText(page, property) {
   const title = page.locator('#title_input');
   await title.waitFor({ timeout: 15000 });
   await inspector?.(page, 'Título');
-  await title.fill(property.title.slice(0, 200));
+  await title.fill(buildTitle(property).slice(0, 200));
   await confirmTask(page, 'title_task', 'Título');
   await fillDescription(page, property);
 }
@@ -641,7 +740,7 @@ async function resumeStage(page, property, phone, resume) {
   const [first] = pendingTasks(resume.stage, resume.task);
   await confirmTask(page, first, TASK_LABELS[first]);
   if (first === 'title_task') await fillDescription(page, property);
-  else if (first === 'description_task') await goToPricing(page);
+  else if (first === 'description_task') { await fillVideo(page, property.videoUrl); await goToPricing(page); }
   else if (first === 'composited_prices_task') await fillContact(page, phone);
 }
 
@@ -655,12 +754,31 @@ function findFormPage(context, formId) {
   return context.pages().find(p => !p.isClosed() && formIdOf(p.url()) === formId) || null;
 }
 
+// The category page of a new listing, opened ahead of time by prewarmListing. Forms in progress have an id in their URL.
+const warmListingPage = context => context.pages().find(p => !p.isClosed() && /\/publicar-inmueble\/?(\?.*)?$/.test(p.url())) || null;
+
+// Opens the next new-listing page in a spare tab (Mercado Libre keeps each draft apart, so the current form is not touched).
+// Best effort: a failure only means the next publication opens its own form as before.
+async function prewarmListing(port) {
+  let conn;
+  try {
+    conn = await connect(port);
+    if (warmListingPage(conn.context)) return;
+    await startNewListing(await conn.context.newPage());
+  } catch (err) {
+    trace('prewarm failed', err.message.split('\n')[0]);
+  } finally {
+    await conn?.browser.close().catch(() => {});
+  }
+}
+
 const STAGES = ['Abriendo formulario', 'Categoría', 'Ubicación', 'Fotos', 'Características', 'Título y descripción', 'Precio y contacto', 'Publicando'];
 
 async function publishProperty(property, onProgress = () => {}, userProfile = {}, port = undefined, options = {}) {
   inspector = options.inspect || null;
   const phone = String(userProfile?.phone || process.env.SELLER_PHONE || '').replace(/\D/g, '');
   if (!phone) throw new Error('Agrega tu celular en tu perfil antes de publicar.');
+  property = { ...property, videoUrl: String(userProfile?.video_url || '') };
   // Without a price the listing would go up at $0: stop before opening any form.
   if (!(Number(property.price) > 0)) {
     return { published: false, stopped: true, steps: [], message: `Plusval no da precio para la propiedad ${property.id}. Agrégalo en Plusval; no se publica a $0.` };
@@ -669,6 +787,8 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   const { browser, context } = await connect(port);
   let page = options.resume ? findFormPage(context, options.resume.form) : null;
   const resumed = !!page;
+  // A batch opens the next form while the current one is still publishing: take that tab when it is ready.
+  const warmed = !page && !!(page = warmListingPage(context));
   trace('start', JSON.stringify({ resume: options.resume || null, tabFound: resumed, openTabs: context.pages().length }));
   // A retry of "Publicando" without its tab may have published already: starting a new form could list it twice.
   if (options.resume?.stage === 'Publicando' && !page) {
@@ -733,7 +853,8 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       next = middle.length;
     } else {
       stage('Abriendo formulario');
-      await startNewListing(page);
+      lastChoice = null;
+      if (!warmed) await startNewListing(page);
     }
     for (const name of middle.slice(next)) {
       stage(name);
@@ -774,4 +895,4 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
 }
 
-module.exports = { publishProperty, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };
+module.exports = { publishProperty, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };

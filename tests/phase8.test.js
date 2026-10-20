@@ -13,7 +13,7 @@ const { spawn } = require('node:child_process');
 
 const { startTestPg } = require('./helpers/pg');
 
-// ---- environment must be set before the app modules are loaded ----
+// Set the environment before the app modules load.
 const PG_PORT = 50000 + Math.floor(Math.random() * 5000);
 const SESSION_SECRET = 'test-session-secret-0123456789abcdef0123';
 process.env.DATABASE_URL = `postgresql://postgres:test@localhost:${PG_PORT}/mlpub_test`;
@@ -24,7 +24,6 @@ process.env.CORS_ORIGINS = 'https://app.example.com, https://other.example.com/'
 let pg, server, base;
 let auth, db, registry;
 
-// ---- helpers ----
 async function http(method, url, { body, cookie, headers = {}, redirect = 'manual', raw } = {}) {
   const res = await fetch(base + url, {
     method,
@@ -66,7 +65,6 @@ after(async () => {
   await pg.stop();
 });
 
-// =====================================================================
 describe('Auth', () => {
   test('healthz is public', async () => {
     const r = await http('GET', '/healthz');
@@ -169,7 +167,18 @@ describe('Auth', () => {
     const save = await http('POST', '/api/profile', { cookie: u.cookie, body: { phone: '8091112222', whatsapp: '8093334444' } });
     assert.equal(save.status, 200);
     const get = await http('GET', '/api/profile', { cookie: u.cookie });
-    assert.deepEqual(get.json, { phone: '8091112222', whatsapp: '8093334444' });
+    assert.deepEqual(get.json, { phone: '8091112222', whatsapp: '8093334444', video: '' });
+  });
+
+  test('profile saves a YouTube video link and rejects other links', async () => {
+    const u = await makeUser();
+    const link = 'https://www.youtube.com/watch?v=abc123';
+    const save = await http('POST', '/api/profile', { cookie: u.cookie, body: { phone: '8091112222', whatsapp: '8093334444', video: link } });
+    assert.equal(save.status, 200);
+    assert.equal((await http('GET', '/api/profile', { cookie: u.cookie })).json.video, link);
+    const bad = await http('POST', '/api/profile', { cookie: u.cookie, body: { phone: '8091112222', whatsapp: '8093334444', video: 'https://example.com/video.mp4' } });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /YouTube o Matterport/);
   });
 
   test('logout clears the cookie', async () => {
@@ -184,7 +193,6 @@ describe('Auth', () => {
   });
 });
 
-// =====================================================================
 describe('Inventory', () => {
   test('inventory is isolated per user', async () => {
     const a = await makeUser(), b = await makeUser();
@@ -216,7 +224,6 @@ describe('Inventory', () => {
   });
 });
 
-// =====================================================================
 describe('Server configuration', () => {
   test('CORS: allowed origin gets credentialed headers (trailing slash/space in config tolerated)', async () => {
     for (const origin of ['https://app.example.com', 'https://other.example.com']) {

@@ -12,7 +12,9 @@
     "set-user-password": "node scripts/db/set-user-password.js",
     "add-user": "node scripts/db/add-user.js",
     "publicar-lista": "node scripts/publish-list.js",
-    "copiar-db": "node scripts/db/copy-to.js"
+    "copiar-db": "node scripts/db/copy-to.js",
+    "retitulo": "node scripts/retitle.js",
+    "poner-id": "node scripts/add-plusval-id.js"
   },
   "engines": {
     "node": ">=22.13"
