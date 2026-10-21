@@ -18,7 +18,7 @@
   "16": "listings.js",
   "17": "Findings",
   "18": "antislop-code Audit Report 003 (code comments)",
-  "19": "registry.js",
+  "19": "location-dialog.test.js",
   "20": "phase8.test.js",
   "21": "Skill y reglas de graphify",
   "22": "Script de arranque",
@@ -26,11 +26,14 @@
   "24": "Script de build de la app Mac",
   "25": "publishProperty",
   "26": "pg.js",
-  "27": "specs.test.js",
-  "28": "ref_node_path",
+  "27": "mlCodeFromUrl",
+  "28": "video-url.test.js",
   "29": "fillLocation",
   "30": "confirmTask",
-  "31": "resume.test.js",
-  "32": "db.js",
-  "33": "contador-publicacion.sh"
+  "31": "ref_node_fs",
+  "32": "solar.test.js",
+  "33": "contador-publicacion.sh",
+  "34": "audit-fixes.test.js",
+  "35": "cors.js",
+  "36": "readAcceptance"
 }
