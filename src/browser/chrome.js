@@ -9,6 +9,7 @@ const EXTRA_FLAGS = (process.env.CHROME_FLAGS || '').split(/\s+/).filter(Boolean
 // Each user gets their own Chrome profile and debugging port, so each keeps their own Mercado Libre login.
 // User 1 keeps the original profile and port, so its existing session is not lost.
 const PORT = 9333;
+const CONNECT_TIMEOUT_MS = Number(process.env.CHROME_CONNECT_TIMEOUT_MS) || 10000;
 function portFor(userId) {
   const id = Number(userId) || 1;
   return id === 1 ? PORT : 9400 + id;
@@ -83,9 +84,16 @@ async function connect(port = PORT) {
   // Chrome sometimes refuses a new CDP session for a moment (seen as "Browser context management is not supported"); try again before failing.
   for (let attempt = 1; ; attempt++) {
     try {
-      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+      // A healthy Chrome connects in under a second. When it answers HTTP but never opens the DevTools
+      // connection it is hung, and waiting the default 30 s per try only delays telling the user.
+      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: CONNECT_TIMEOUT_MS });
       return { browser, context: browser.contexts()[0] };
     } catch (err) {
+      if (err.name === 'TimeoutError') {
+        const hung = new Error('Chrome no responde. Ciérralo y vuelve a abrirlo desde la app.');
+        hung.chromeUnresponsive = true;
+        throw hung;
+      }
       if (attempt >= 3 || !/Browser context management is not supported/.test(err.message)) throw err;
       await new Promise(r => setTimeout(r, 500 * attempt));
     }

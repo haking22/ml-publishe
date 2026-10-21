@@ -20,12 +20,20 @@ const exclusive = fn => {
 
 let server, base;
 const legalFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-legal-')), 'legal.json');
+const timingsFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-timings-')), 'tiempos.jsonl');
 
 before(async () => {
   stub('browser/chrome', { portFor: () => 9333, isLoggedIn: async () => true, isRunning: async () => true, openChrome: async () => {}, clearMercadoLibreCookies: async () => {} });
-  stub('browser/publisher', { publishProperty: (...args) => state.publish(...args) });
+  stub('browser/publisher', {
+    publishProperty: (...args) => state.publish(...args),
+    downloadPhotos: async images => { state.downloads.push(images); return []; }
+  });
   stub('backend/services/scraper', {
-    scrapeProperty: async url => ({ id: url.split('/').pop(), title: `Propiedad ${url.split('/').pop()}`, sourceUrl: url }),
+    scrapeProperty: async url => {
+      const id = url.split('/').pop();
+      state.log.push(`scrape ${id}`);
+      return { id, title: `Propiedad ${id}`, sourceUrl: url, images: state.images };
+    },
     extractPropertyId: line => line.match(/(\d+)\s*$/)[1],
     listPropertyIds: async () => []
   });
@@ -49,6 +57,7 @@ before(async () => {
   process.env.LEGAL_ACCEPTANCE_FILE = legalFile;
 
   process.env.AUTO_RETRY_PAUSE_MS = '1';
+  process.env.PUBLISH_TIMINGS_FILE = timingsFile;
   const { app } = require('../src/backend/server');
   server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   base = `http://127.0.0.1:${server.address().port}`;
@@ -60,6 +69,9 @@ beforeEach(() => {
   state.recorded = [];
   state.alreadyPublished = new Set();
   state.publish = async () => ({ published: true, url: 'https://ml.example/1' });
+  state.downloads = [];
+  state.log = [];
+  state.images = undefined;
 });
 
 const post = (url, body, signal, user) => fetch(`${base}${url}`, {
@@ -191,6 +203,72 @@ describe('Batch flow', () => {
       if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
     });
     assert.equal(calls, 1);
+  });
+
+  const twoProperties = (a, b) => `https://plusval.com.do/propiedad/${a}\nhttps://plusval.com.do/propiedad/${b}`;
+
+  test('when Chrome stops responding the batch stops at once, without errors on the properties or asking', async () => {
+    let calls = 0;
+    state.publish = async () => {
+      calls++;
+      throw Object.assign(new Error('Chrome no responde. Ciérralo y vuelve a abrirlo desde la app.'), { chromeUnresponsive: true });
+    };
+    const res = await post('/api/ml/batch', { source: twoProperties(140, 141), count: 2 });
+    const events = await readBatch(res);
+    assert.equal(calls, 1, 'the second property is not tried against a hung Chrome');
+    assert.equal(events.some(e => e.type === 'awaiting-decision'), false);
+    assert.equal(state.recorded.length, 0);
+    assert.equal(events.find(e => e.type === 'item-done').status, 'skipped');
+    const done = events.find(e => e.type === 'batch-done');
+    assert.match(done.message, /Chrome no responde/);
+    assert.equal(done.cancelled, true);
+  });
+
+  test('the next property is read and its photos downloaded while the current one publishes', async () => {
+    state.images = ['https://cdn.example/1-full.jpg'];
+    const prefetched = [];
+    state.publish = async property => {
+      prefetched.push(Boolean(property.prefetchedPhotos));
+      state.log.push(`publish start ${property.id}`);
+      await new Promise(r => setTimeout(r, 50));
+      state.log.push(`publish end ${property.id}`);
+      return { published: true, url: `https://ml.example/${property.id}` };
+    };
+    const res = await post('/api/ml/batch', { source: twoProperties(150, 151), count: 2 });
+    await readBatch(res);
+    assert.ok(state.log.indexOf('scrape 151') < state.log.indexOf('publish end 150'), state.log.join(' | '));
+    assert.equal(state.downloads.length, 2);
+    assert.deepEqual(prefetched, [true, true]);
+  });
+
+  test('a retry does not reuse the photos prepared for the first try', async () => {
+    state.images = ['https://cdn.example/1-full.jpg'];
+    const prefetched = [];
+    state.publish = async property => {
+      prefetched.push(Boolean(property.prefetchedPhotos));
+      if (prefetched.length === 1) throw stall('Fotos', 'f12');
+      return { published: true, url: 'https://ml.example/12' };
+    };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/152', count: 1 });
+    await readBatch(res);
+    assert.deepEqual(prefetched, [true, false]);
+  });
+
+  test('each publication leaves a line with how long every stage took', async () => {
+    state.publish = async (property, onProgress) => {
+      for (const stage of ['Abriendo formulario', 'Categoría', 'Fotos']) onProgress({ stage, index: 0, total: 8 });
+      return { published: true, url: 'https://ml.example/13' };
+    };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/153', count: 1 });
+    await readBatch(res);
+    // The line is written in the background so it never slows the batch: wait for it.
+    const read = () => (fsSync.existsSync(timingsFile) ? fsSync.readFileSync(timingsFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+    for (let i = 0; i < 50 && !read().some(l => l.propertyId === '153'); i++) await new Promise(r => setTimeout(r, 20));
+    const line = read().find(l => l.propertyId === '153');
+    assert.equal(line.result, 'publicada');
+    assert.deepEqual(line.stages.map(s => s.stage), ['Preparar', 'En cola', 'Abriendo formulario', 'Categoría', 'Fotos']);
+    assert.ok(line.stages.every(s => s.ms >= 0));
+    assert.equal(line.totalMs, line.stages.reduce((sum, s) => sum + s.ms, 0));
   });
 
   const failWithOptions = () => ({

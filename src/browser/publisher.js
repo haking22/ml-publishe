@@ -464,18 +464,23 @@ async function waitForPhotosUploaded(page, timeoutMs = 120000) {
 }
 
 async function uploadPhotos(page, property) {
-  // The public Plusval page is the first source; when it shows no photos, the CRM "Imágenes" tab is read instead.
-  let images = property.images;
+  // A batch downloads the photos while the previous property publishes; they serve once, then are deleted below.
+  let files = (await property.prefetchedPhotos?.catch(() => null)) || [];
+  property.prefetchedPhotos = null;
   let crmError = null;
-  if (!images?.length) {
-    images = await readCrmImages(page.context(), property.id).catch(err => {
-      trace('crm images failed', err.message);
-      crmError = err.message;
-      return [];
-    });
-    trace('photos from the CRM tab', images.length);
+  if (!files.length) {
+    // The public Plusval page is the first source; when it shows no photos, the CRM "Imágenes" tab is read instead.
+    let images = property.images;
+    if (!images?.length) {
+      images = await readCrmImages(page.context(), property.id).catch(err => {
+        trace('crm images failed', err.message);
+        crmError = err.message;
+        return [];
+      });
+      trace('photos from the CRM tab', images.length);
+    }
+    files = await downloadPhotos(images);
   }
-  const files = await downloadPhotos(images);
   try {
     if (!files.length) {
       const why = crmError ? ` No se pudieron leer las fotos del CRM: ${crmError.split('\n')[0]}` : '';

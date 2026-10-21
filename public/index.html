@@ -919,8 +919,9 @@ $('#batchForm').addEventListener('submit', async e => {
         if (at >= 0) errors.splice(at, 1);
         setState(evt.index, 'Reintentando…');
       } else if (evt.type === 'batch-done') {
-        bar.classList.add(evt.failed === 0 ? 'ok' : 'err');
-        label.textContent = `${evt.published} ${evt.published === 1 ? 'publicada' : 'publicadas'}, ${evt.failed} con error${evt.cancelled ? '. Tanda detenida' : ''}`;
+        bar.classList.add(evt.failed === 0 && !evt.message ? 'ok' : 'err');
+        // `message` says why the server stopped the batch on its own (for example, Chrome stopped responding).
+        label.textContent = `${evt.published} ${evt.published === 1 ? 'publicada' : 'publicadas'}, ${evt.failed} con error${evt.cancelled ? '. Tanda detenida' : ''}${evt.message ? `. ${evt.message}` : ''}`;
         rows.forEach((r, i) => { if (r.state.textContent === 'En espera') setState(i, 'No se publicó'); });
       }
     }, controller.signal);
