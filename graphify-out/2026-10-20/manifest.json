@@ -180,9 +180,9 @@
     "semantic_hash": ""
   },
   "src/browser/crm.js": {
-    "mtime": 1792528265.7931967,
-    "seen": 1792528268.809862,
-    "ast_hash": "9c28fbfc87badc109dda41bf661c3e40",
+    "mtime": 1792535739.75516,
+    "seen": 1792535805.454326,
+    "ast_hash": "63c8870d2325f5757166a67846285c86",
     "semantic_hash": ""
   },
   "src/browser/listings.js": {
@@ -222,9 +222,9 @@
     "semantic_hash": "b78704852f47d61b0d6e42aa4e5fd34b"
   },
   "tests/crm.test.js": {
-    "mtime": 1791946140.0324526,
-    "seen": 1791946165.3679569,
-    "ast_hash": "71efd61eb5bdb2ce9d494e7be932bbe3",
+    "mtime": 1792535757.2533183,
+    "seen": 1792535805.4545121,
+    "ast_hash": "7541dd85e76b444ef68e42b485f43c6e",
     "semantic_hash": ""
   },
   "tests/helpers/pg.js": {

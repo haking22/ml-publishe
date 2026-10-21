@@ -1,13 +1,13 @@
 # Graph Report - ml-publisher  (2026-10-20)
 
 ## Corpus Check
-- 74 files · ~57,954 words
+- 74 files · ~58,501 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 7 file(s) not represented in the graph (top: (none) 3, .css 2, .example 1)
 
 ## Summary
-- 631 nodes · 1070 edges · 32 communities (26 shown, 6 thin omitted)
-- Extraction: 87% EXTRACTED · 13% INFERRED · 0% AMBIGUOUS · INFERRED: 134 edges (avg confidence: 0.85)
+- 632 nodes · 1073 edges · 34 communities (27 shown, 7 thin omitted)
+- Extraction: 87% EXTRACTED · 13% INFERRED · 0% AMBIGUOUS · INFERRED: 135 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
@@ -28,14 +28,14 @@
 - Lanzador y diálogos de usuario
 - auth.js
 - Manifiesto de la app
-- registry.js
+- nightly-errors.js
 - retitulo-2026-10-17.md
 - retitle.js
 - batch-flow.test.js
 - listings.js
 - Findings
 - antislop-code Audit Report 003 (code comments)
-- location-dialog.test.js
+- registry.js
 - phase8.test.js
 - Skill y reglas de graphify
 - Script de arranque
@@ -44,9 +44,11 @@
 - publishProperty
 - pg.js
 - specs.test.js
+- ref_node_path
 - fillLocation
 - confirmTask
 - resume.test.js
+- db.js
 - contador-publicacion.sh
 
 ## God Nodes (most connected - your core abstractions)
@@ -55,10 +57,10 @@
 3. `scrapeProperty()` - 15 edges
 4. `main()` - 13 edges
 5. `Pantalla Publicar en Mercado Libre (index.html)` - 13 edges
-6. `confirmTask()` - 12 edges
-7. `scripts` - 11 edges
-8. `main()` - 11 edges
-9. `listCrmPropertyIds()` - 11 edges
+6. `listCrmPropertyIds()` - 12 edges
+7. `confirmTask()` - 12 edges
+8. `scripts` - 11 edges
+9. `main()` - 11 edges
 10. `Puente de datos Plusval → Mercado Libre` - 11 edges
 
 ## Surprising Connections (you probably didn't know these)
@@ -76,19 +78,19 @@
 ## Import Cycles
 - None detected.
 
-## Communities (32 total, 6 thin omitted)
+## Communities (34 total, 7 thin omitted)
 
 ### Community 0 - "publisher.js"
-Cohesion: 0.11
-Nodes (20): AMENITY_SWITCHES, { buildTitle }, CATEGORY_FOR_TYPE, compressPhoto(), { connect }, DESCRIPTION_SWITCHES, downloadPhotos(), fetchPhoto() (+12 more)
+Cohesion: 0.10
+Nodes (25): AMENITY_SWITCHES, { buildTitle }, CATEGORY_FOR_TYPE, chooseOption(), compressPhoto(), { connect }, continueBlocked(), DESCRIPTION_SWITCHES (+17 more)
 
 ### Community 1 - "ref_node_assert"
-Cohesion: 0.07
-Nodes (25): cheerio, sharp, checkAvailability(), cheerio, parseAvailability(), normalizeVideoUrl(), VIDEO_HOSTS, assert (+17 more)
+Cohesion: 0.06
+Nodes (28): sharp, normalizeVideoUrl(), VIDEO_HOSTS, assert, auth, { publishProperty }, { test, describe }, assert (+20 more)
 
 ### Community 2 - "server.js"
-Cohesion: 0.06
-Nodes (32): corsMiddleware(), activeBatches, auth, { checkAvailability }, chosenAnswers, chrome, { corsMiddleware }, crypto (+24 more)
+Cohesion: 0.05
+Nodes (36): cheerio, corsMiddleware(), activeBatches, auth, { checkAvailability }, chosenAnswers, chrome, { corsMiddleware } (+28 more)
 
 ### Community 3 - "publish-list.js"
 Cohesion: 0.08
@@ -108,7 +110,7 @@ Nodes (32): dependencies, cheerio, dotenv, express, http-proxy, pg, playwright, 
 
 ### Community 7 - "chrome.js"
 Cohesion: 0.09
-Nodes (31): resolveBatch(), { chromium }, clearMercadoLibreCookies(), connect(), ensureOpenTab(), EXTRA_FLAGS, isLoggedIn(), isRunning() (+23 more)
+Nodes (32): resolveBatch(), { chromium }, clearMercadoLibreCookies(), connect(), ensureOpenTab(), EXTRA_FLAGS, isLoggedIn(), isRunning() (+24 more)
 
 ### Community 8 - "Puente de datos Plusval → Mercado Libre"
 Cohesion: 0.12
@@ -119,16 +121,16 @@ Cohesion: 0.13
 Nodes (17): APP, askUser(), CONFIG_FILE, crypto, fs, linkIfMissing(), loadConfig(), log() (+9 more)
 
 ### Community 10 - "auth.js"
-Cohesion: 0.08
-Nodes (27): path, readline, from, INV_COLS, path, { Pool }, to, USER_COLS (+19 more)
+Cohesion: 0.18
+Nodes (15): createToken(), crypto, currentUser(), db, fails, getCookie(), isHttps(), login() (+7 more)
 
 ### Community 11 - "Manifiesto de la app"
 Cohesion: 0.13
 Nodes (14): background_color, categories, description, display, icons, name, orientation, prefer_related_applications (+6 more)
 
-### Community 12 - "registry.js"
-Cohesion: 0.07
-Nodes (14): pg, fs, path, { Pool }, db, fs, KNOWN, main() (+6 more)
+### Community 12 - "nightly-errors.js"
+Cohesion: 0.15
+Nodes (10): fs, path, { Pool }, db, fs, KNOWN, main(), path (+2 more)
 
 ### Community 14 - "retitle.js"
 Cohesion: 0.08
@@ -150,10 +152,6 @@ Nodes (13): antislop Audit Report 002, Checked and passing, F1 (HIGH): Em dash u
 Cohesion: 0.18
 Nodes (10): antislop-code Audit Report 003 (code comments), C1 (LOW): `====` banners above test groups, C2 (LOW): `---- … ----` labels, C3 (LOW): Stale and long header in `retitle.js`, C4 (LOW): Three-line header in `title.js`, Findings, Fix log (approved: C1 to C4), Kept on purpose (+2 more)
 
-### Community 19 - "location-dialog.test.js"
-Cohesion: 0.20
-Nodes (9): chooseOption(), continueBlocked(), fillMissingLocation(), pickLoose(), readDialogOptions(), assert, { chooseOption }, { continueBlocked } (+1 more)
-
 ### Community 20 - "phase8.test.js"
 Cohesion: 0.17
 Nodes (10): app, assert, crypto, http(), makeUser(), os, path, { spawn } (+2 more)
@@ -163,12 +161,16 @@ Cohesion: 0.27
 Nodes (12): chooseCategory(), confirmLockedLocation(), findFormPage(), formIdOf(), prewarmListing(), publishProperty(), startNewListing(), StopError (+4 more)
 
 ### Community 26 - "pg.js"
-Cohesion: 0.15
-Nodes (9): embedded-postgres, fs, os, path, { Pool }, startTestPg(), assert, { startTestPg } (+1 more)
+Cohesion: 0.22
+Nodes (6): embedded-postgres, fs, os, path, { Pool }, startTestPg()
 
 ### Community 27 - "specs.test.js"
 Cohesion: 0.40
 Nodes (4): assert, base, { deriveOptionalSpecs, deriveAmenitySwitches }, { test, describe }
+
+### Community 28 - "ref_node_path"
+Cohesion: 0.20
+Nodes (6): path, readline, path, readline, createUser(), hashPassword()
 
 ### Community 29 - "fillLocation"
 Cohesion: 0.22
@@ -182,6 +184,10 @@ Nodes (8): confirmTask(), fillContact(), fillDescription(), fillPriceAndContact(
 Cohesion: 0.40
 Nodes (4): pendingTasks(), assert, { pendingTasks, formIdOf }, { test, describe }
 
+### Community 32 - "db.js"
+Cohesion: 0.17
+Nodes (8): pg, from, INV_COLS, path, { Pool }, to, USER_COLS, { Pool }
+
 ## Ambiguous Edges - Review These
 - `Login con Google (propuesto)` → `Pantalla de login con usuario y contrasena`  [AMBIGUOUS]
   docs/flujo-online.html · relation: conceptually_related_to
@@ -189,7 +195,7 @@ Nodes (4): pendingTasks(), assert, { pendingTasks, formIdOf }, { test, describe 
 ## Knowledge Gaps
 - **14 isolated node(s):** `dotenv`, `Skill graphify (.claude/skills/graphify)`, `Reglas de graphify (CLAUDE.md raiz)`, `Migraciones en scripts/db/`, `Traza server.log (TRACE=1)` (+9 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 338 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **6 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **7 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
@@ -201,7 +207,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **What connects `dotenv`, `Skill graphify (.claude/skills/graphify)`, `Reglas de graphify (CLAUDE.md raiz)` to the rest of the system?**
   _14 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `publisher.js` be split into smaller, more focused modules?**
-  _Cohesion score 0.11428571428571428 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.10153846153846154 - nodes in this community are weakly interconnected._
 - **Why does `Login con Google (OpenID Connect)` connect `Pantalla Publicar en Mercado Libre (index.html)` to `auth.js`?**
   _High betweenness centrality (0.047) - this node is a cross-community bridge._
 - **Are the 3 inferred relationships involving `scrapeProperty()` (e.g. with `Estructura` and `Integración`) actually correct?**
