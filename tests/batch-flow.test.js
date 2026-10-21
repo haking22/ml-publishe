@@ -48,6 +48,7 @@ before(async () => {
   fsSync.writeFileSync(legalFile, JSON.stringify({ users: { 1: { version: '1.0', acceptedAt: new Date().toISOString() } } }));
   process.env.LEGAL_ACCEPTANCE_FILE = legalFile;
 
+  process.env.AUTO_RETRY_PAUSE_MS = '1';
   const { app } = require('../src/backend/server');
   server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   base = `http://127.0.0.1:${server.address().port}`;
@@ -135,6 +136,61 @@ describe('Batch flow', () => {
     });
     assert.equal(calls, 2);
     assert.equal(events.find(e => e.type === 'batch-done').published, 1);
+  });
+
+  // publishProperty throws (with where it stopped) when Chrome or Mercado Libre stalled on a step.
+  const stall = (stage, form = null) => Object.assign(new Error('No se pudo publicar. Causa: Timeout 60000ms exceeded.'), { resume: { stage, task: undefined, form } });
+
+  test('a stall is retried once on its own, from where it stopped, without asking the user', async () => {
+    const seen = [];
+    state.publish = async (...args) => {
+      seen.push(args[4]?.resume || null);
+      if (seen.length === 1) throw stall('Fotos', 'f10');
+      return { published: true, url: 'https://ml.example/10' };
+    };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/130', count: 1 });
+    const events = await readBatch(res);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[1], { stage: 'Fotos', task: undefined, form: 'f10' });
+    assert.equal(events.some(e => e.type === 'awaiting-decision'), false);
+    assert.ok(events.some(e => e.type === 'retrying' && e.auto === true));
+    assert.equal(events.filter(e => e.type === 'item-done' && e.status === 'failed').length, 0);
+    assert.equal(events.find(e => e.type === 'batch-done').published, 1);
+    assert.equal(state.recorded.length, 0, 'a failure that cleared on the retry leaves no error behind');
+  });
+
+  test('a second stall is not retried again: it is recorded and the user decides', async () => {
+    let calls = 0;
+    state.publish = async () => { calls++; throw stall('Título y descripción'); };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/131', count: 1 });
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
+    });
+    assert.equal(calls, 2);
+    assert.equal(state.recorded.length, 1);
+    assert.equal(state.recorded[0][3], 'Título y descripción');
+    assert.equal(events.find(e => e.type === 'batch-done').failed, 1);
+  });
+
+  test('a stall while publishing is never retried automatically, so a listing is not published twice', async () => {
+    let calls = 0;
+    state.publish = async () => { calls++; throw stall('Publicando', 'f11'); };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/132', count: 1 });
+    await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
+    });
+    assert.equal(calls, 1);
+    assert.equal(state.recorded[0][3], 'Publicando');
+  });
+
+  test('an error that did not come from a stalled step (no place to resume) is not retried', async () => {
+    let calls = 0;
+    state.publish = async () => { calls++; throw new Error('Agrega tu celular en tu perfil antes de publicar.'); };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/133', count: 1 });
+    await readBatch(res, async evt => {
+      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
+    });
+    assert.equal(calls, 1);
   });
 
   const failWithOptions = () => ({

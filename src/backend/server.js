@@ -212,6 +212,8 @@ app.post('/api/ml/publish', async (req, res) => {
 
 const MAX_BATCH = 50;
 const PAUSE_BETWEEN_MS = 300;
+// Breathing room before the automatic retry of a stalled publication.
+const AUTO_RETRY_PAUSE_MS = Number(process.env.AUTO_RETRY_PAUSE_MS) || 2000;
 
 // Accepts either a list of property links (one per line) or a single plusval.com.do search URL.
 async function resolveBatch(user, source, count, published) {
@@ -365,14 +367,17 @@ app.post('/api/ml/batch', async (req, res) => {
         return { ok: true, url: result.url };
       } catch (err) {
         console.error(err);
-        return { ok: false, message: err.message, resume: err.resume };
+        // publishProperty throws with `resume` when Chrome or Mercado Libre stalled (a timeout), as opposed to
+        // stopping with a message the user has to act on. A stall is worth one more try; Publicar itself never is.
+        const transient = Boolean(err.resume) && err.resume.stage !== 'Publicando';
+        return { ok: false, message: err.message, resume: err.resume, transient };
       }
     };
 
     for (const [index, id] of plan.ids.entries()) {
       if (cancelled || stopped) break;
       send({ type: 'item-start', index, id });
-      let resume = null;
+      let resume = null, autoRetried = false;
       while (true) {
         // Re-check before every attempt, including retries, so a stop never starts one more publication.
         if (cancelled || stopped) break;
@@ -399,6 +404,15 @@ app.post('/api/ml/batch', async (req, res) => {
           send({ type: 'item-done', index, id, status: 'published', url: outcome.url });
           await resolveErrors(user, id).catch(console.error);
           break;
+        }
+        // A stall usually clears on its own (the 49872 photos hung for 3 min and went through on the next try),
+        // so try once more from where it stopped before bothering the user. A second failure asks as usual.
+        if (outcome.transient && !autoRetried) {
+          autoRetried = true;
+          resume = { ...outcome.resume };
+          send({ type: 'retrying', index, id, auto: true });
+          await new Promise(r => setTimeout(r, AUTO_RETRY_PAUSE_MS));
+          continue;
         }
         send({ type: 'item-done', index, id, status: 'failed', message: outcome.message, choice: outcome.choice });
         await recordError(user, batchId, id, outcome.resume?.stage ?? null, outcome.message).catch(console.error);

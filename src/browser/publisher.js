@@ -481,8 +481,9 @@ async function uploadPhotos(page, property) {
       const why = crmError ? ` No se pudieron leer las fotos del CRM: ${crmError.split('\n')[0]}` : '';
       throw new StopError(`No se pudo descargar ninguna foto de Plusval. Revisa que la propiedad tenga fotos y vuelve a intentar.${why}`);
     }
-    // Large photo sets can take well over the 30 s default to hand over to the browser.
-    await page.locator('input[id^="input-omni-photo-uploader"]').setInputFiles(files, { timeout: 180000 });
+    // Large photo sets can take over the 30 s default to hand over to the browser, but a real hand-over ends well
+    // inside a minute: past that Chrome is stuck (7 photos once hung for 3 min), and the batch retries it.
+    await page.locator('input[id^="input-omni-photo-uploader"]').setInputFiles(files, { timeout: 60000 });
   } finally {
     if (files.length) await fs.rm(path.dirname(files[0]), { recursive: true, force: true });
   }
