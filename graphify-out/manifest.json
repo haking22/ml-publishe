@@ -150,16 +150,16 @@
     "semantic_hash": "b66aabc0c390cfc9ff0a0225a4be6b3d"
   },
   "src/backend/server.js": {
-    "mtime": 1792545402.8873696,
-    "seen": 1792545558.991384,
-    "ast_hash": "c0245d12788e117c0e8a0e264cbbe3bb",
+    "mtime": 1792725251.9580681,
+    "seen": 1792725621.267675,
+    "ast_hash": "c14fb0abc9d0fcd0cdcb6624b72bd01c",
     "semantic_hash": ""
   },
   "src/backend/services/availability.js": {
-    "mtime": 1791590559.6448627,
-    "seen": 1791859640.572674,
-    "ast_hash": "9e665a9764c2dd257f85ddae197929fb",
-    "semantic_hash": "9e665a9764c2dd257f85ddae197929fb"
+    "mtime": 1792725251.8598192,
+    "seen": 1792725621.2676759,
+    "ast_hash": "45e4047bb30c468a76bfd6d65113a91b",
+    "semantic_hash": ""
   },
   "src/backend/services/ml-sync.js": {
     "mtime": 1791845309.4608827,
@@ -204,15 +204,15 @@
     "semantic_hash": "a8a2ad9c62c69b7740039dac6ab7ddff"
   },
   "tests/availability.test.js": {
-    "mtime": 1791590576.5615134,
-    "seen": 1791859640.5726779,
-    "ast_hash": "027715b36502e56e691edfd6133c0aaf",
-    "semantic_hash": "027715b36502e56e691edfd6133c0aaf"
+    "mtime": 1792725251.9284549,
+    "seen": 1792725621.26785,
+    "ast_hash": "4c386fe0500ac9e4752195f8ceb1173f",
+    "semantic_hash": ""
   },
   "tests/batch-flow.test.js": {
-    "mtime": 1792545445.3992288,
-    "seen": 1792545558.991602,
-    "ast_hash": "472a9d1083baba601032a0ede34bfba0",
+    "mtime": 1792726507.9196236,
+    "seen": 1792726612.421066,
+    "ast_hash": "afae737b5622ff15e72a1b00e5f6e81d",
     "semantic_hash": ""
   },
   "tests/captcha-wait.test.js": {
@@ -384,9 +384,9 @@
     "semantic_hash": "98aab9c42fe5b5994158f8aec80312cc"
   },
   "public/index.html": {
-    "mtime": 1792545318.6744597,
-    "seen": 1792545558.9923031,
-    "ast_hash": "4534519a86f4cc12a2691e2700db2d5b",
+    "mtime": 1792726576.3881116,
+    "seen": 1792726612.421669,
+    "ast_hash": "bde69addb9d2f0c53e5e5c3442fed296",
     "semantic_hash": ""
   },
   "public/legal/aviso.html": {
@@ -507,6 +507,12 @@
     "mtime": 1792545374.5842152,
     "seen": 1792545558.991621,
     "ast_hash": "98e919e6008e51eca9e640acfe28145b",
+    "semantic_hash": ""
+  },
+  "docs/prompt-app.md": {
+    "mtime": 1792712397.7505805,
+    "seen": 1792725621.2684789,
+    "ast_hash": "0a8b16ff00e20a4ed58f6fb3061ec0b7",
     "semantic_hash": ""
   }
 }
