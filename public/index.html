@@ -252,13 +252,15 @@ function shareProperty(p) {
   btn.onclick = async () => {
     const price = p.price == null ? 'Precio a consultar' : `${p.price.toLocaleString('es-DO')} ${p.currency === 'USD' ? 'USD' : 'RD$'}`;
     const text = `${p.title}\n${p.location.city}\n${price}`;
-    const data = { title: 'Propiedad', text, url: window.location.href };
+    // The public Plusval page, not this app's address: a CRM link or localhost would not open for whoever receives it.
+    const link = `https://plusval.com.do/propiedad/${encodeURIComponent(p.id)}`;
+    const data = { title: 'Propiedad', text, url: link };
 
     if (navigator.share) {
       try { await navigator.share(data); }
       catch (e) { if (e.name !== 'AbortError') showToast('No se pudo compartir. Copia el link.'); }
     } else {
-      await navigator.clipboard.writeText(`${text}\n${window.location.href}`);
+      await navigator.clipboard.writeText(`${text}\n${link}`);
       showToast('Link copiado.');
     }
   };
