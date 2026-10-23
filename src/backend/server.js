@@ -20,6 +20,8 @@ const auth = require('./auth');
 const { normalizeVideoUrl } = require('./video-url');
 
 const { corsMiddleware } = require('./cors');
+const { errorHandler } = require('./error-handler');
+const { installProcessGuards } = require('./process-guards');
 
 const app = express();
 // Railway and most hosts terminate TLS in a proxy; trust it so secure cookies and req.ip work.
@@ -663,10 +665,7 @@ app.use('/remoto', (req, res) => {
   remoteProxy.web(req, res);
 });
 
-app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(400).json({ error: err.message });
-});
+app.use(errorHandler);
 
 // Re-checks each published property on Plusval 30 days after publication (and every 30 days after that).
 // It only records the result; pausing or deleting always needs a click.
@@ -708,6 +707,7 @@ function start() {
 }
 
 if (require.main === module) {
+  installProcessGuards();
   start();
   startValidationScheduler();
 }
