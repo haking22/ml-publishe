@@ -11,7 +11,7 @@
   "9": "Lanzador y diálogos de usuario",
   "10": "auth.js",
   "11": "Manifiesto de la app",
-  "12": "registry.js",
+  "12": "nightly-errors.js",
   "13": "retitulo-2026-10-17.md",
   "14": "retitle.js",
   "15": "batch-flow.test.js",
@@ -35,5 +35,6 @@
   "33": "contador-publicacion.sh",
   "34": "resume.test.js",
   "35": "cors.js",
-  "36": "readAcceptance"
+  "36": "error-handler.test.js",
+  "37": "error-handler.js"
 }

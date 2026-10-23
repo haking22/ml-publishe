@@ -1,17 +1,17 @@
-# Graph Report - ml-publisher  (2026-10-22)
+# Graph Report - ml-publisher  (2026-10-23)
 
 ## Corpus Check
-- 77 files · ~61,188 words
+- 80 files · ~62,888 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 9 file(s) not represented in the graph (top: (none) 4, .css 2, .example 1)
 
 ## Summary
-- 654 nodes · 1105 edges · 37 communities (29 shown, 8 thin omitted)
-- Extraction: 87% EXTRACTED · 13% INFERRED · 0% AMBIGUOUS · INFERRED: 139 edges (avg confidence: 0.85)
+- 672 nodes · 1135 edges · 38 communities (31 shown, 7 thin omitted)
+- Extraction: 87% EXTRACTED · 13% INFERRED · 0% AMBIGUOUS · INFERRED: 143 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `d29b6683`
+- Built from commit: `7e644dcc`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -28,7 +28,7 @@
 - Lanzador y diálogos de usuario
 - auth.js
 - Manifiesto de la app
-- registry.js
+- nightly-errors.js
 - retitulo-2026-10-17.md
 - retitle.js
 - batch-flow.test.js
@@ -52,7 +52,8 @@
 - contador-publicacion.sh
 - resume.test.js
 - cors.js
-- readAcceptance
+- error-handler.test.js
+- error-handler.js
 
 ## God Nodes (most connected - your core abstractions)
 1. `publishProperty()` - 22 edges
@@ -81,7 +82,7 @@
 ## Import Cycles
 - None detected.
 
-## Communities (37 total, 8 thin omitted)
+## Communities (38 total, 7 thin omitted)
 
 ### Community 0 - "publisher.js"
 Cohesion: 0.10
@@ -93,11 +94,11 @@ Nodes (7): Arquitectura, Cómo se ejecuta, Endpoints principales, Interfaz (`pub
 
 ### Community 2 - "server.js"
 Cohesion: 0.06
-Nodes (25): activeBatches, auth, { checkAvailability }, chosenAnswers, chrome, { corsMiddleware }, crypto, express (+17 more)
+Nodes (32): activeBatches, auth, { checkAvailability }, chosenAnswers, chrome, { corsMiddleware }, crypto, { errorHandler } (+24 more)
 
 ### Community 3 - "publish-list.js"
 Cohesion: 0.07
-Nodes (40): Estructura, Formato de una regla, Reglas numéricas (`fields.json`), args, auth, db, dropFromList(), DRY_RUN (+32 more)
+Nodes (39): Estructura, Formato de una regla, Reglas numéricas (`fields.json`), args, auth, db, dropFromList(), DRY_RUN (+31 more)
 
 ### Community 4 - "Pantalla Publicar en Mercado Libre (index.html)"
 Cohesion: 0.05
@@ -109,11 +110,11 @@ Nodes (32): appendIdOnMl(), APPLY, args, chrome, csv(), db, fs, LIMIT (+24 more)
 
 ### Community 6 - "package.json"
 Cohesion: 0.06
-Nodes (32): dependencies, cheerio, dotenv, express, http-proxy, pg, playwright, sharp (+24 more)
+Nodes (31): dependencies, cheerio, dotenv, express, http-proxy, pg, playwright, sharp (+23 more)
 
 ### Community 7 - "chrome.js"
-Cohesion: 0.09
-Nodes (32): resolveBatch(), { chromium }, clearMercadoLibreCookies(), connect(), ensureOpenTab(), EXTRA_FLAGS, isLoggedIn(), isRunning() (+24 more)
+Cohesion: 0.08
+Nodes (33): { chromium }, clearMercadoLibreCookies(), connect(), ensureOpenTab(), EXTRA_FLAGS, isLoggedIn(), isRunning(), openChrome() (+25 more)
 
 ### Community 8 - "deriveOptionalSpecs"
 Cohesion: 0.14
@@ -124,16 +125,16 @@ Cohesion: 0.13
 Nodes (17): APP, askUser(), CONFIG_FILE, crypto, fs, linkIfMissing(), loadConfig(), log() (+9 more)
 
 ### Community 10 - "auth.js"
-Cohesion: 0.11
-Nodes (21): path, readline, path, readline, createToken(), createUser(), crypto, currentUser() (+13 more)
+Cohesion: 0.06
+Nodes (24): path, readline, path, readline, createToken(), createUser(), crypto, currentUser() (+16 more)
 
 ### Community 11 - "Manifiesto de la app"
 Cohesion: 0.13
 Nodes (14): background_color, categories, description, display, icons, name, orientation, prefer_related_applications (+6 more)
 
-### Community 12 - "registry.js"
-Cohesion: 0.05
-Nodes (20): pg, from, INV_COLS, path, { Pool }, to, USER_COLS, fs (+12 more)
+### Community 12 - "nightly-errors.js"
+Cohesion: 0.09
+Nodes (17): pg, from, INV_COLS, path, { Pool }, to, USER_COLS, fs (+9 more)
 
 ### Community 14 - "retitle.js"
 Cohesion: 0.08
@@ -177,7 +178,7 @@ Nodes (8): cheerio, checkAvailability(), cheerio, parseAvailability(), readUntil
 
 ### Community 28 - "ref_node_assert"
 Cohesion: 0.06
-Nodes (28): sharp, normalizeVideoUrl(), VIDEO_HOSTS, assert, auth, { publishProperty }, { test, describe }, assert (+20 more)
+Nodes (25): sharp, normalizeVideoUrl(), VIDEO_HOSTS, assert, auth, { publishProperty }, { test, describe }, assert (+17 more)
 
 ### Community 29 - "fillLocation"
 Cohesion: 0.32
@@ -199,20 +200,28 @@ Nodes (5): guardListingAction(), runScheduledValidation(), startValidationSchedu
 Cohesion: 0.40
 Nodes (4): pendingTasks(), assert, { pendingTasks, formIdOf }, { test, describe }
 
+### Community 36 - "error-handler.test.js"
+Cohesion: 0.18
+Nodes (9): express, createProcessGuards(), installProcessGuards(), assert, { createProcessGuards }, { errorHandler, INTERNAL_MESSAGE }, express, { spawnSync } (+1 more)
+
+### Community 37 - "error-handler.js"
+Cohesion: 0.60
+Nodes (4): errorHandler(), isInternal(), PARSER_MESSAGES, statusOf()
+
 ## Ambiguous Edges - Review These
 - `Login con Google (propuesto)` → `Pantalla de login con usuario y contrasena`  [AMBIGUOUS]
   docs/flujo-online.html · relation: conceptually_related_to
 
 ## Knowledge Gaps
 - **14 isolated node(s):** `dotenv`, `Skill graphify (.claude/skills/graphify)`, `Reglas de graphify (CLAUDE.md raiz)`, `Migraciones en scripts/db/`, `Traza server.log (TRACE=1)` (+9 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 353 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **8 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 363 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **7 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Nueve etapas de Mercado Libre` connect `Pantalla Publicar en Mercado Libre (index.html)` to `publisher.js`?**
-  _High betweenness centrality (0.072) - this node is a cross-community bridge._
+  _High betweenness centrality (0.070) - this node is a cross-community bridge._
 - **Are the 3 inferred relationships involving `publishProperty()` (e.g. with `Arquitectura` and `Integración`) actually correct?**
   _`publishProperty()` has 3 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `dotenv`, `Skill graphify (.claude/skills/graphify)`, `Reglas de graphify (CLAUDE.md raiz)` to the rest of the system?**
