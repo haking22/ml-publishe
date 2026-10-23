@@ -784,6 +784,13 @@ $('#batchForm').addEventListener('submit', async e => {
   let published = 0, failed = 0, startedAt = 0, running = true;
   const rows = [];
   const errors = [];
+  // Counts come from each property's last outcome, so a retry never counts twice.
+  const tally = () => {
+    const done = rows.filter(r => r?.outcome);
+    finished = done.length;
+    published = done.filter(r => r.outcome === 'published').length;
+    failed = done.filter(r => r.outcome === 'failed').length;
+  };
   const clock = ms => {
     const s = Math.floor(ms / 1000);
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -921,11 +928,11 @@ $('#batchForm').addEventListener('submit', async e => {
         setState(evt.index, `${evt.stage}…`);
         draw();
       } else if (evt.type === 'item-done') {
-        finished++;
         stepFrac = 0;
         const row = rows[evt.index];
-        if (evt.status === 'published') published++;
-        else if (evt.status !== 'skipped') failed++;
+        // The outcome of the last attempt: a property retried after an error is counted once, not once per attempt.
+        row.outcome = evt.status === 'published' ? 'published' : evt.status === 'skipped' ? 'skipped' : 'failed';
+        tally();
         if (evt.status === 'published') {
           row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
           row.state.className = 'state ok';
@@ -944,6 +951,10 @@ $('#batchForm').addEventListener('submit', async e => {
         const name = rows[evt.index].name.textContent;
         const at = errors.findIndex(e => e.name === name);
         if (at >= 0) errors.splice(at, 1);
+        rows[evt.index].outcome = null;
+        tally();
+        draw();
+        drawCounter();
         setState(evt.index, 'Reintentando…');
       } else if (evt.type === 'batch-done') {
         bar.classList.add(evt.failed === 0 && !evt.message ? 'ok' : 'err');

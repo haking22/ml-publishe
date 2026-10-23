@@ -181,7 +181,9 @@ function startStream(res) {
 }
 
 async function requireSession(user) {
-  if (!(await chrome.isLoggedIn(chrome.portFor(user)))) throw new Error('Abre Chrome e inicia sesión en Mercado Libre primero');
+  if (!(await chrome.isLoggedIn(chrome.portFor(user)))) {
+    throw new Error('Mercado Libre no tiene sesión iniciada en el Chrome de la app. Abre Chrome, inicia sesión en Mercado Libre y vuelve a intentar.');
+  }
 }
 
 app.post('/api/ml/publish', async (req, res) => {

@@ -20,7 +20,8 @@ const LOCATION_FOR_CITY = {
   'Boca Chica': ['Santo Domingo', 'Boca Chica'],
   'Los Alcarrizos': ['Santo Domingo', 'Los Alcarrizos'],
   'Bavaro - Punta Cana': ['La Altagracia', 'Lagunas de Nisibón'],
-  'La Altagracia': ['La Altagracia', 'Salvaleón de Higüey']
+  'La Altagracia': ['La Altagracia', 'Salvaleón de Higüey'],
+  'San Fco. de Macoris': ['Duarte', 'San Francisco de Macorís']
 };
 
 const ADDRESS_PLACEHOLDER = 'Incluye calle, número, comuna y ciudad.';
@@ -313,8 +314,21 @@ async function startNewListing(page) {
   await page.waitForURL(/publicar-inmueble/, { timeout: 20000 });
 }
 
+const categoryOf = property => CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
+
+// A tab opened ahead of time can be stale: left mid-way (only the sale/rent options on screen) by an attempt that
+// stopped. Every publication would then wait 30 s for a category that is not there, so it is trusted only when the
+// first step is showing; otherwise it starts again like a new tab.
+async function ensureCategoryStep(page, property, restart = startNewListing) {
+  const showing = await page.getByText(categoryOf(property), { exact: true }).first().waitFor({ timeout: 2500 }).then(() => true, () => false);
+  if (showing) return false;
+  trace('stale warm tab, starting over', page.url().slice(0, 120));
+  await restart(page);
+  return true;
+}
+
 async function chooseCategory(page, property) {
-  const category = CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
+  const category = categoryOf(property);
   await page.getByText(category, { exact: true }).first().click();
   await page.getByText(property.operation || 'Venta', { exact: true }).first().click();
   await page.getByRole('button', { name: 'Confirmar' }).click();
@@ -861,6 +875,7 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       stage('Abriendo formulario');
       lastChoice = null;
       if (!warmed) await startNewListing(page);
+      else await ensureCategoryStep(page, property);
     }
     for (const name of middle.slice(next)) {
       stage(name);
@@ -901,4 +916,4 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
 }
 
-module.exports = { publishProperty, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };
+module.exports = { LOCATION_FOR_CITY, ensureCategoryStep, publishProperty, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };

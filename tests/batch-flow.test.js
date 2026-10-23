@@ -23,7 +23,7 @@ const legalFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-legal
 const timingsFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-timings-')), 'tiempos.jsonl');
 
 before(async () => {
-  stub('browser/chrome', { portFor: () => 9333, isLoggedIn: async () => true, isRunning: async () => true, openChrome: async () => {}, clearMercadoLibreCookies: async () => {} });
+  stub('browser/chrome', { portFor: () => 9333, isLoggedIn: async () => state.loggedIn !== false, isRunning: async () => true, openChrome: async () => {}, clearMercadoLibreCookies: async () => {} });
   stub('browser/publisher', {
     publishProperty: (...args) => state.publish(...args),
     downloadPhotos: async images => { state.downloads.push(images); return []; }
@@ -66,6 +66,7 @@ before(async () => {
 after(() => new Promise(resolve => server.close(resolve)));
 
 beforeEach(() => {
+  state.loggedIn = true;
   state.recorded = [];
   state.alreadyPublished = new Set();
   state.publish = async () => ({ published: true, url: 'https://ml.example/1' });
@@ -321,6 +322,17 @@ describe('Batch flow', () => {
       }
     });
     assert.equal(refused.status, 400);
+  });
+
+  test('without a Mercado Libre session the batch does not start and publishes nothing', async () => {
+    state.loggedIn = false;
+    let calls = 0;
+    state.publish = async () => { calls++; return { published: true, url: 'https://ml.example/12' }; };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/130', count: 1 });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /no tiene sesión iniciada/);
+    assert.equal(calls, 0);
+    assert.deepEqual(state.log, [], 'not even Plusval is read');
   });
 
   test('Detener while the publication waits for the queue never publishes it', async () => {
