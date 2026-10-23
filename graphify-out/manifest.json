@@ -150,9 +150,9 @@
     "semantic_hash": "b66aabc0c390cfc9ff0a0225a4be6b3d"
   },
   "src/backend/server.js": {
-    "mtime": 1792729507.6626523,
-    "seen": 1792729555.3986409,
-    "ast_hash": "d4b274e481c2c5fc97457705d6681bf8",
+    "mtime": 1792729919.8630443,
+    "seen": 1792730318.6319659,
+    "ast_hash": "224974dc5ef3d0d59655104dc07d536e",
     "semantic_hash": ""
   },
   "src/backend/services/availability.js": {
@@ -174,9 +174,9 @@
     "semantic_hash": ""
   },
   "src/browser/chrome.js": {
-    "mtime": 1792545237.7096725,
-    "seen": 1792545558.991509,
-    "ast_hash": "ec32b6b8dbceb25054e4cd11c6f286cc",
+    "mtime": 1792729919.8356254,
+    "seen": 1792730318.632086,
+    "ast_hash": "b050577ad74a08b1a28fb0ad4a310c11",
     "semantic_hash": ""
   },
   "src/browser/crm.js": {
@@ -192,9 +192,9 @@
     "semantic_hash": "405de6ec60f1989c082896f3db85275e"
   },
   "src/browser/publisher.js": {
-    "mtime": 1792545328.3237817,
-    "seen": 1792545558.9915571,
-    "ast_hash": "b3727870caf4fde0e780278fc6e18640",
+    "mtime": 1792730038.6847627,
+    "seen": 1792730318.63214,
+    "ast_hash": "6e6c9351b43209792ba40e982479934d",
     "semantic_hash": ""
   },
   "tests/audit-fixes.test.js": {
@@ -210,9 +210,9 @@
     "semantic_hash": ""
   },
   "tests/batch-flow.test.js": {
-    "mtime": 1792726507.9196236,
-    "seen": 1792726612.421066,
-    "ast_hash": "afae737b5622ff15e72a1b00e5f6e81d",
+    "mtime": 1792729934.524899,
+    "seen": 1792730318.632324,
+    "ast_hash": "816ad43b7249954e1a778d260c8558a9",
     "semantic_hash": ""
   },
   "tests/captcha-wait.test.js": {
@@ -384,9 +384,9 @@
     "semantic_hash": "98aab9c42fe5b5994158f8aec80312cc"
   },
   "public/index.html": {
-    "mtime": 1792726576.3881116,
-    "seen": 1792726612.421669,
-    "ast_hash": "bde69addb9d2f0c53e5e5c3442fed296",
+    "mtime": 1792730278.092585,
+    "seen": 1792730318.633667,
+    "ast_hash": "ab8d72ce192d16b3a0798a96e68acb6c",
     "semantic_hash": ""
   },
   "public/legal/aviso.html": {
@@ -531,6 +531,18 @@
     "mtime": 1792729531.2440853,
     "seen": 1792729555.398978,
     "ast_hash": "f4efa72e5d3cfc29198dbd1c033fc1ff",
+    "semantic_hash": ""
+  },
+  "tests/location-map.test.js": {
+    "mtime": 1792730038.688648,
+    "seen": 1792730318.6324968,
+    "ast_hash": "b679ef7d6e2d7cb92e2612d0cd9677f0",
+    "semantic_hash": ""
+  },
+  "tests/session-check.test.js": {
+    "mtime": 1792729934.1713982,
+    "seen": 1792730318.632668,
+    "ast_hash": "aef0d2417037c512a43d225c04142314",
     "semantic_hash": ""
   }
 }

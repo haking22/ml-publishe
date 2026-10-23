@@ -150,9 +150,9 @@
     "semantic_hash": "b66aabc0c390cfc9ff0a0225a4be6b3d"
   },
   "src/backend/server.js": {
-    "mtime": 1792725251.9580681,
-    "seen": 1792725621.267675,
-    "ast_hash": "c14fb0abc9d0fcd0cdcb6624b72bd01c",
+    "mtime": 1792729507.6626523,
+    "seen": 1792729555.3986409,
+    "ast_hash": "d4b274e481c2c5fc97457705d6681bf8",
     "semantic_hash": ""
   },
   "src/backend/services/availability.js": {
@@ -192,9 +192,9 @@
     "semantic_hash": "405de6ec60f1989c082896f3db85275e"
   },
   "src/browser/publisher.js": {
-    "mtime": 1792545328.3237817,
-    "seen": 1792545558.9915571,
-    "ast_hash": "b3727870caf4fde0e780278fc6e18640",
+    "mtime": 1792729793.117739,
+    "seen": 1792729865.19605,
+    "ast_hash": "d0906f278462c41c13af104adc419253",
     "semantic_hash": ""
   },
   "tests/audit-fixes.test.js": {
@@ -513,6 +513,30 @@
     "mtime": 1792712397.7505805,
     "seen": 1792725621.2684789,
     "ast_hash": "0a8b16ff00e20a4ed58f6fb3061ec0b7",
+    "semantic_hash": ""
+  },
+  "src/backend/error-handler.js": {
+    "mtime": 1792729504.626676,
+    "seen": 1792729555.398574,
+    "ast_hash": "8c4f8d1a8761d4cbb2e63c7b0fa7f369",
+    "semantic_hash": ""
+  },
+  "src/backend/process-guards.js": {
+    "mtime": 1792729504.7172625,
+    "seen": 1792729555.398575,
+    "ast_hash": "66a127361c572f51baa1b1170e8f1b00",
+    "semantic_hash": ""
+  },
+  "tests/error-handler.test.js": {
+    "mtime": 1792729531.2440853,
+    "seen": 1792729555.398978,
+    "ast_hash": "f4efa72e5d3cfc29198dbd1c033fc1ff",
+    "semantic_hash": ""
+  },
+  "tests/location-map.test.js": {
+    "mtime": 1792729801.003935,
+    "seen": 1792729865.196213,
+    "ast_hash": "c061d4e3ee6f17bf416d205dd99ed91e",
     "semantic_hash": ""
   }
 }
