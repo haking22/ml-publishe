@@ -488,7 +488,7 @@ const statusOf = check => (check.available === true ? 'available' : check.availa
 
 // Plusval answers in about a second per property, so a few checks run at once instead of one after another.
 // Kept modest so Plusval is not hammered; VALIDATE_CONCURRENCY changes it.
-const VALIDATE_CONCURRENCY = Math.max(1, Number(process.env.VALIDATE_CONCURRENCY) || 8);
+const VALIDATE_CONCURRENCY = Math.max(1, Number(process.env.VALIDATE_CONCURRENCY) || 16);
 
 // Checks every published property still exists on Plusval, a few at a time, and streams each result as it lands.
 app.post('/api/inventory/validate', async (req, res) => {

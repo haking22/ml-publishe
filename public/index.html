@@ -98,6 +98,8 @@ const el = (tag, props = {}, ...children) => {
 
 // True while a batch is publishing, so leaving the "Validar el CRM" tab can say so.
 let batchActive = false;
+// After Detener, how long to wait for the property in progress to finish (the slowest seen took 75 s).
+const STOP_GRACE_MS = 3 * 60 * 1000;
 
 async function api(path, body) {
   const res = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'include' } : { credentials: 'include' });
@@ -759,24 +761,44 @@ $('#batchForm').addEventListener('submit', async e => {
   const bar = el('div', { className: 'progress' }, el('div', { className: 'progress-head' }, label, pct), track);
   const stop = el('button', { type: 'button', className: 'stop-btn', textContent: 'Detener' });
   let activeBatchId = null;
-  stop.onclick = () => {
+  stop.onclick = async () => {
     stop.disabled = true;
     stop.textContent = 'Deteniendo…';
-    // Tell the server to stop first, then drop the connection.
-    const asked = activeBatchId
-      ? fetch('/api/ml/batch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ batchId: activeBatchId }) }).catch(() => {})
-      : Promise.resolve();
-    asked.finally(() => controller.abort());
+    // The server finishes the property in progress and starts no other, then ends the stream with its result.
+    // Only when it cannot be told (or never answers) is the connection dropped, leaving that result unknown.
+    const res = activeBatchId
+      ? await fetch('/api/ml/batch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ batchId: activeBatchId }) }).catch(() => null)
+      : null;
+    if (!res?.ok) { controller.abort(); return; }
+    label.textContent = 'Deteniendo: termina la propiedad en curso y no empieza otra…';
+    setTimeout(() => controller.abort(), STOP_GRACE_MS);
   };
-  out.replaceChildren(bar,
+  const counter = el('p', { className: 'batch-counter' });
+  out.replaceChildren(bar, counter,
     el('p', { className: 'note', textContent: 'Se publican una por una. No cierres Chrome ni esta página.' }),
     el('div', { className: 'batch-controls' }, stop), notes, list);
   btn.disabled = true;
   batchActive = true;
 
   let total = 0, finished = 0, stepFrac = 0;
+  let published = 0, failed = 0, startedAt = 0, running = true;
   const rows = [];
   const errors = [];
+  const clock = ms => {
+    const s = Math.floor(ms / 1000);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+  // Ticks every second; the remaining time is the average so far times the properties still left.
+  const drawCounter = () => {
+    if (!startedAt) return;
+    const elapsed = Date.now() - startedAt;
+    const parts = [`${finished} de ${total}`, `${published} ${published === 1 ? 'publicada' : 'publicadas'}`];
+    if (failed) parts.push(`${failed} con error`);
+    parts.push(`${clock(elapsed)} transcurrido`);
+    if (running && finished && finished < total) parts.push(`quedan ~${clock(elapsed / finished * (total - finished))}`);
+    counter.textContent = parts.join(' · ');
+  };
+  const ticker = setInterval(drawCounter, 1000);
   const draw = () => {
     const v = total ? ((finished + stepFrac) / total) * 100 : 0;
     fill.style.width = `${v}%`;
@@ -887,6 +909,8 @@ $('#batchForm').addEventListener('submit', async e => {
         if (total < evt.requested) extra.push(`Pediste ${evt.requested}; solo hay ${total} disponibles.`);
         if (extra.length) notes.replaceChildren(message('warn', extra.join('\n')));
         label.textContent = `Publicando ${total} ${total === 1 ? 'propiedad' : 'propiedades'}`;
+        startedAt = Date.now();
+        drawCounter();
       } else if (evt.type === 'item-start') {
         stepFrac = 0;
         setState(evt.index, 'Leyendo ficha…');
@@ -900,6 +924,8 @@ $('#batchForm').addEventListener('submit', async e => {
         finished++;
         stepFrac = 0;
         const row = rows[evt.index];
+        if (evt.status === 'published') published++;
+        else if (evt.status !== 'skipped') failed++;
         if (evt.status === 'published') {
           row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
           row.state.className = 'state ok';
@@ -911,6 +937,7 @@ $('#batchForm').addEventListener('submit', async e => {
           errors.push({ name: rows[evt.index].name.textContent, message: evt.message });
         }
         draw();
+        drawCounter();
       } else if (evt.type === 'awaiting-decision') {
         onDecision(evt);
       } else if (evt.type === 'retrying') {
@@ -937,6 +964,9 @@ $('#batchForm').addEventListener('submit', async e => {
       out.prepend(message('err', err.message));
     }
   } finally {
+    running = false;
+    clearInterval(ticker);
+    drawCounter();
     stop.remove();
     btn.disabled = false;
     batchActive = false;

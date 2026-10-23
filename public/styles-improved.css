@@ -466,6 +466,13 @@ summary:focus-visible {
   color: var(--caoba-suave);
 }
 
+.batch-counter {
+  margin: 4px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .progress-track {
   height: 6px;
   border-radius: 3px;
