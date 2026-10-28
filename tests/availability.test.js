@@ -1,6 +1,6 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseAvailability, readUntilTitle } = require('../src/backend/services/availability');
+const { parseAvailability, readUntilTitle, isOwnListingUrl } = require('../src/backend/services/availability');
 
 // A response whose body arrives in the given chunks, counting how many were read.
 function chunked(chunks) {
@@ -34,6 +34,15 @@ describe('Plusval availability', () => {
     const html = await readUntilTitle(res);
     assert.equal(state.read, 2);
     assert.deepEqual(parseAvailability(html), { available: true, title: 'Apartamento en Naco' });
+  });
+
+  test('a listing that still resolves to its own URL is kept', () => {
+    assert.equal(isOwnListingUrl('https://plusval.com.do/propiedad/50187', '50187'), true);
+  });
+
+  test('a listing redirected to the search page is not its own URL', () => {
+    const search = 'https://plusval.com.do/buscar?disabled=1&action=1&location%5B%5D=s-144&type%5B%5D=1';
+    assert.equal(isOwnListingUrl(search, '50254'), false);
   });
 
   test('reads the whole page when it has no title', async () => {

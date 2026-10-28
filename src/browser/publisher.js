@@ -429,7 +429,7 @@ async function fillLocation(page, property, chosenAddress = null) {
   if (!suggestion) {
     const target = [sector, city].filter(Boolean).join(', ');
     const err = new StopError(seen.length
-      ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta de la lista.`
+      ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta de la lista. Sugirió: ${[...new Set(seen)].slice(0, 5).join(' | ')}`
       : `Mercado Libre no sugirió ninguna dirección para "${target}". Escríbela en Chrome.`);
     if (seen.length) err.choice = { field: 'dirección', wanted: target, options: [...new Set(seen)] };
     throw err;

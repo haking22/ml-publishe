@@ -394,8 +394,19 @@ async function validateInventory() {
   status.setAttribute('aria-live', 'polite');
   const meter = el('progress', { max: 1, value: 0 });
   meter.setAttribute('aria-label', 'Avance de la validación');
-  const list = el('ul', { className: 'items' });
-  out.prepend(status, meter, list);
+  // Results are grouped by state, and the problems come first: "No disponible", then "Sin comprobar", then "Disponible".
+  const groups = el('div');
+  const sections = {};
+  const order = [['err', 'No disponibles'], ['', 'Sin comprobar'], ['ok', 'Disponibles']];
+  const sectionFor = kind => {
+    if (!sections[kind]) {
+      const label = order.find(([k]) => k === kind)[1];
+      sections[kind] = { heading: el('h3', { textContent: label }), list: el('ul', { className: 'items' }) };
+    }
+    for (const [k] of order) if (sections[k]) groups.append(sections[k].heading, sections[k].list);
+    return sections[kind].list;
+  };
+  out.prepend(status, meter, groups);
   try {
     await streamFrom('/api/inventory/validate', {}, evt => {
       if (evt.type === 'start') {
@@ -406,7 +417,7 @@ async function validateInventory() {
       if (evt.type === 'item') {
         const state = evt.available === true ? 'Disponible' : evt.available === false ? 'No disponible' : 'Sin comprobar';
         const kind = evt.available === true ? 'ok' : evt.available === false ? 'err' : '';
-        list.append(el('li', {}, el('strong', { textContent: evt.title || `Propiedad ${evt.id}` }),
+        sectionFor(kind).append(el('li', {}, el('strong', { textContent: evt.title || `Propiedad ${evt.id}` }),
           el('span', { className: `state ${kind}`, textContent: state }),
           evt.available === false ? el('span', { className: 'muted', textContent: evt.reason }) : null));
         status.textContent = `Revisadas ${evt.checked}`;
@@ -416,7 +427,9 @@ async function validateInventory() {
         status.textContent = `Listo: ${evt.total} revisadas, ${evt.unavailable} no disponibles, ${evt.unknown} sin comprobar`;
       }
     });
-    await loadInventory([status, meter]);
+    // The problems stay on top after the run; the long "Disponibles" list is dropped, the table already shows them.
+    if (sections.ok) { sections.ok.heading.remove(); sections.ok.list.remove(); }
+    await loadInventory([status, meter, groups]);
   } catch (err) {
     status.textContent = `No se pudo validar: ${err.message}`;
     status.className = 'err-text';
@@ -523,8 +536,9 @@ async function loadInventory(extra = inventoryExtra) {
       el('p', { className: 'muted', textContent: lastChecked ? `Última validación en Plusval: ${shortDate(lastChecked)}` : 'Todavía no has validado las propiedades en Plusval.' }),
       gone.length ? el('div', { className: 'error-summary', role: 'alert' },
         el('h3', { textContent: `Alerta: ${gone.length} ${gone.length === 1 ? 'propiedad ya no está' : 'propiedades ya no están'} en Plusval` }),
-        el('ul', {}, ...gone.map(i => el('li', { textContent: i.title || `Propiedad ${i.id}` }))),
-        el('p', { textContent: 'Cada una tiene su botón para pausarla en Mercado Libre en la lista de abajo.' })) : null);
+        el('ul', {}, ...gone.map(i => el('li', { textContent: i.title || `Propiedad ${i.id}` })))) : null,
+      bulkBlock('pause', gone.filter(i => !i.pausedAt).length),
+      bulkBlock('delete', gone.filter(i => i.pausedAt).length));
     // A search looks through every property, not only the ones that need review.
     const query = inventoryQuery.trim().toLowerCase();
     const all = query ? data.items.filter(item => matchesInventory(item, query)) : showAllInventory ? data.items : review;
@@ -554,9 +568,153 @@ async function loadInventory(extra = inventoryExtra) {
           ? inventoryTable(visible)
           : el('p', { className: 'muted', textContent: query ? 'Ninguna propiedad coincide con la búsqueda.' : 'Nada por revisar. Todas las publicadas están validadas y disponibles en Plusval.' }),
         pager));
+    watchBulk('pause');
+    watchBulk('delete');
   } catch (err) {
     content.replaceChildren(el('p', { className: 'err-text', textContent: `Error: ${err.message}` }));
   }
+}
+
+// "Pausar todas" and "Eliminar todas" run on the server in the background: the page starts one and then reads its
+// progress every few seconds. Closing or reloading the page does not stop it; coming back shows where it is.
+const BULK_UI = {
+  pause: {
+    route: '/api/listings/pause-all',
+    button: n => (n === 1 ? 'Pausar la activa' : `Pausar las ${n} activas`),
+    intro: n => (n === 1 ? 'De ellas, 1 sigue activa en Mercado Libre.' : `De ellas, ${n} siguen activas en Mercado Libre. Puedes pausarlas todas de una vez.`),
+    confirm: n => `¿Pausar ${n === 1 ? 'el anuncio' : `${n} anuncios`} en Mercado Libre?\n\nSolo los activos que ya no están en Plusval; cada uno se vuelve a comprobar antes. Podrás reactivarlos después desde Mercado Libre.`,
+    running: 'Pausando en Mercado Libre',
+    doneOne: 'pausado', doneMany: 'pausados',
+    failed: n => (n === 1 ? '1 no se pudo pausar y sigue en la tabla con su botón Pausar' : `${n} no se pudieron pausar y siguen en la tabla con su botón Pausar`),
+    finished: 'Pausa terminada',
+    danger: false
+  },
+  delete: {
+    route: '/api/listings/delete-all',
+    button: n => (n === 1 ? 'Eliminar la pausada' : `Eliminar las ${n} pausadas`),
+    intro: n => (n === 1 ? 'De ellas, 1 ya está pausada.' : `De ellas, ${n} ya están pausadas. Puedes eliminarlas todas de Mercado Libre de una vez.`),
+    confirm: n => `¿Eliminar ${n === 1 ? 'el anuncio' : `${n} anuncios`} de Mercado Libre?\n\nSolo los pausados que ya no están en Plusval; cada uno se vuelve a comprobar antes. Esta acción no se puede deshacer.`,
+    running: 'Eliminando en Mercado Libre',
+    doneOne: 'eliminado', doneMany: 'eliminados',
+    failed: n => (n === 1 ? '1 no se pudo eliminar y sigue en la tabla con su botón Eliminar' : `${n} no se pudieron eliminar y siguen en la tabla con su botón Eliminar`),
+    finished: 'Eliminación terminada',
+    danger: true
+  }
+};
+const bulkTimers = {};
+const LOST_JOB = 'Se perdió el avance porque el servidor se reinició. Lo que quedó sin hacer sigue en la tabla; pulsa el botón otra vez para continuar.';
+
+function bulkBlock(action, eligible) {
+  const ui = BULK_UI[action];
+  // tabindex -1 lets the page move focus here when a run ends, without adding a Tab stop.
+  const status = el('p', { id: `${action}AllStatus`, className: 'muted', role: 'status', tabIndex: -1 });
+  status.setAttribute('aria-live', 'polite');
+  const meter = el('progress', { id: `${action}AllMeter`, max: 1, value: 0, hidden: true });
+  meter.setAttribute('aria-label', `Avance: ${ui.running.toLowerCase()}`);
+  // Pausing is the usual next step, so it carries the primary style; deleting stays red and secondary.
+  const start = el('button', { type: 'button', id: `${action}AllBtn`, className: ui.danger ? 'action-btn danger' : 'action-btn primary', textContent: ui.button(eligible), hidden: !eligible, onclick: () => startBulk(action, eligible) });
+  const stop = el('button', { type: 'button', id: `${action}AllStop`, className: 'action-btn', textContent: 'Detener', hidden: true, onclick: () => stopBulk(action) });
+  return el('div', { className: 'bulk-action' }, eligible ? el('p', { textContent: ui.intro(eligible) }) : null, start, stop, meter, status);
+}
+
+// The summary keeps the normal color; only the part about failures is shown as an error.
+function bulkText(action, job) {
+  const ui = BULK_UI[action];
+  if (job.running) {
+    return {
+      main: job.stopped
+        ? `Deteniendo: termina el anuncio en curso (${job.done} de ${job.total} hechos).`
+        : `${ui.running}: ${job.done} de ${job.total}. Sigue en el servidor aunque cierres esta página.`,
+      problem: null
+    };
+  }
+  const main = `${ui.finished}: ${job.succeeded} ${job.succeeded === 1 ? ui.doneOne : ui.doneMany} de ${job.total}${job.stopped ? ', detenido por ti' : ''}.`;
+  const problems = [];
+  if (job.failed.length) problems.push(`${ui.failed(job.failed.length)}.`);
+  if (job.halted) problems.push(job.halted);
+  return { main, problem: problems.join(' ') || null };
+}
+
+function showBulk(action, job) {
+  const status = $(`#${action}AllStatus`);
+  if (!status || !job) return;
+  const { main, problem } = bulkText(action, job);
+  status.className = 'muted';
+  status.replaceChildren(main, problem ? ' ' : '', problem ? el('span', { className: 'err-inline', textContent: problem }) : '');
+  const meter = $(`#${action}AllMeter`);
+  if (meter) { meter.hidden = !job.running; meter.max = Math.max(1, job.total); meter.value = job.done; }
+  const start = $(`#${action}AllBtn`);
+  const stop = $(`#${action}AllStop`);
+  if (stop) { stop.hidden = !job.running; stop.disabled = job.stopped; }
+  if (start && job.running) {
+    // The start button hides while it has focus; hand the focus to Detener so a keyboard user is not sent to the top.
+    const hadFocus = document.activeElement === start;
+    start.hidden = true;
+    if (hadFocus && stop && !stop.disabled) stop.focus();
+  }
+}
+
+function showBulkLost(action) {
+  const status = $(`#${action}AllStatus`);
+  if (!status) return;
+  status.className = 'muted';
+  status.replaceChildren(el('span', { className: 'err-inline', textContent: LOST_JOB }));
+}
+
+// Focus was on the block (or already lost to the page) when the run ended: put it back on the result.
+const focusWasInBlock = action => {
+  const active = document.activeElement;
+  return !active || active === document.body || Boolean(active.closest?.(`#${action}AllStatus, #${action}AllStop, #${action}AllBtn`));
+};
+
+async function watchBulk(action) {
+  const { route } = BULK_UI[action];
+  const { job } = await api(route).catch(() => ({ job: null }));
+  showBulk(action, job);
+  if (!job?.running || bulkTimers[action]) return;
+  bulkTimers[action] = setInterval(async () => {
+    let job;
+    try {
+      ({ job } = await api(route));
+    } catch {
+      // The server can be down for a few seconds while it restarts; keep asking instead of giving up.
+      const status = $(`#${action}AllStatus`);
+      if (status) status.textContent = 'No hay conexión con el servidor; vuelvo a intentarlo…';
+      return;
+    }
+    if (job?.running) { showBulk(action, job); return; }
+    clearInterval(bulkTimers[action]);
+    bulkTimers[action] = null;
+    const refocus = focusWasInBlock(action);
+    // Paused and deleted listings change the table and the counts, so they are read again.
+    await loadInventory();
+    // No job at all means the server restarted and forgot the one this page was following.
+    if (job) showBulk(action, job); else showBulkLost(action);
+    if (refocus) $(`#${action}AllStatus`)?.focus();
+  }, 3000);
+}
+
+async function startBulk(action, count) {
+  const ui = BULK_UI[action];
+  if (!confirm(ui.confirm(count))) return;
+  const start = $(`#${action}AllBtn`);
+  if (start) start.disabled = true;
+  try {
+    const { job } = await api(ui.route, {});
+    if (start) start.disabled = false;
+    showBulk(action, job);
+    await watchBulk(action);
+  } catch (err) {
+    showToast(err.message);
+    if (start) { start.disabled = false; start.focus(); }
+  }
+}
+
+async function stopBulk(action) {
+  const { job } = await api(`${BULK_UI[action].route}/stop`, {}).catch(err => { showToast(err.message); return {}; });
+  showBulk(action, job);
+  // Detener turns disabled while the listing in progress finishes; keep the focus on the status that explains it.
+  $(`#${action}AllStatus`)?.focus();
 }
 
 // Typing reloads the inventory after a short pause, so a fast typist does not send a request per key.
@@ -743,7 +901,7 @@ $('#batchForm').addEventListener('submit', async e => {
   if (batchActive) { showToast('Ya hay una publicación en curso. Espera a que termine o deténla.'); return; }
   const out = $('#batchResult');
   const btn = $('#batchBtn');
-  const count = Math.max(1, Math.min(50, Number($('#batchCount').value) || 1));
+  const count = Math.max(1, Number($('#batchCount').value) || 1);
   if (!session.loggedIn) await renderChrome();
   if (!session.loggedIn) {
     out.replaceChildren(message('warn', 'Abre Chrome e inicia sesión en Mercado Libre con el botón de arriba a la derecha.'));

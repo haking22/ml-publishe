@@ -27,6 +27,11 @@ async function readUntilTitle(res) {
   return html;
 }
 
+// Plusval sends a removed listing to its search page (/buscar) with a 200, so the final URL must still be the listing's own.
+function isOwnListingUrl(finalUrl, id) {
+  return new URL(finalUrl).pathname === `/propiedad/${id}`;
+}
+
 async function checkAvailability(propertyId) {
   const id = String(propertyId);
   const url = `https://plusval.com.do/propiedad/${id}`;
@@ -34,6 +39,10 @@ async function checkAvailability(propertyId) {
     const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'follow', signal: AbortSignal.timeout(30000) });
     if (res.status === 404 || res.status === 410) return { id, available: false, reason: 'La ficha ya no existe en Plusval' };
     if (!res.ok) return { id, available: null, reason: `Plusval respondió ${res.status}; no se pudo comprobar` };
+    if (!isOwnListingUrl(res.url || url, id)) {
+      await res.body?.cancel().catch(() => {});
+      return { id, available: false, reason: 'Plusval redirigió la ficha a otra página: probablemente ya no está publicada' };
+    }
     const { available, title } = parseAvailability(await readUntilTitle(res));
     return available
       ? { id, available: true, title }
@@ -43,4 +52,4 @@ async function checkAvailability(propertyId) {
   }
 }
 
-module.exports = { checkAvailability, parseAvailability, readUntilTitle };
+module.exports = { checkAvailability, parseAvailability, readUntilTitle, isOwnListingUrl };

@@ -1,6 +1,8 @@
 const { connect } = require('./chrome');
 
 const LIST_URL = 'https://vendedores.mercadolibre.com.do/publicaciones/listado';
+// Mercado Libre redirects the list to /publicaciones and adds the search to the query, so the tab is recognised by this prefix.
+const LIST_PREFIX = 'https://vendedores.mercadolibre.com.do/publicaciones';
 
 // Mercado Libre listing codes look like MRD-760757266; the seller panel searches by the number only.
 function mlCodeFromUrl(url) {
@@ -8,19 +10,40 @@ function mlCodeFromUrl(url) {
   return match ? match[1] : null;
 }
 
-async function openAndSelect(page, code) {
-  await page.goto(LIST_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+// Finds the listing's row and returns its checkbox. On a page that already shows the list it only searches the
+// next code (the list is not loaded again); `fresh` forces a clean load. A search that finds nothing on a reused
+// list is repeated on a clean one, so "no encontrado" is only ever said after a fresh load.
+// How many listing rows are selected. Other checkboxes on the page (filters, "select all") are not rows and not counted.
+const checkedRowCount = () => [...document.querySelectorAll('input[type=checkbox]:checked')].filter(box => {
+  let row = box;
+  for (let i = 0; i < 14 && row.parentElement; i++) {
+    row = row.parentElement;
+    if (row.querySelectorAll('input[type=checkbox]').length === 1 && row.innerText.length > 80) return /#\d{6,}/.test(row.innerText);
+  }
+  return false;
+}).length;
+
+async function openAndSelect(page, code, { fresh = false } = {}) {
   const search = page.getByPlaceholder('Buscar por título, código o SKU');
-  await search.waitFor({ timeout: 30000 });
-  // Let the full list finish loading first; otherwise it can overwrite the search result.
-  await page.waitForFunction(() => /\b\d[\d.,]*\s+publicaciones?\b/.test(document.body.innerText), null, { timeout: 30000 }).catch(() => {});
-  await page.waitForTimeout(600);
-  await search.click();
+  // A row left selected by an earlier action would be hit by the next toolbar click, so a list with any selection is not reused.
+  const reusable = !fresh && page.url().startsWith(LIST_PREFIX) && await search.isVisible().catch(() => false)
+    && await page.evaluate(checkedRowCount).then(count => count === 0, () => false);
+  if (!reusable) {
+    await page.goto(LIST_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await search.waitFor({ timeout: 30000 });
+    // Let the full list finish loading first; otherwise it can overwrite the search result.
+    await page.waitForFunction(() => /\b\d[\d.,]*\s+publicaciones?\b/.test(document.body.innerText), null, { timeout: 30000 }).catch(() => {});
+    await page.waitForTimeout(600);
+  }
+  // fill() focuses the field itself; a click can land on the side menu, which sometimes covers the field.
   await search.fill(code);
   await search.press('Enter');
   // Wait for the row (or an empty result) instead of a fixed pause; the list can be slow to load.
-  await page.waitForFunction(code => document.body.innerText.includes(`#${code}`) || /\b0 publicaciones\b/.test(document.body.innerText), code, { timeout: 25000 }).catch(() => {});
-  await page.waitForTimeout(400);
+  const result = await page.waitForFunction(code => {
+    const text = document.body.innerText;
+    if (text.includes(`#${code}`)) return 'row';
+    return /\b0 publicaciones\b/.test(text) ? 'empty' : false;
+  }, code, { timeout: 25000 }).then(handle => handle.jsonValue(), () => null);
   if (/captcha/i.test(page.url())) return { error: 'Mercado Libre pidió un captcha. Resuélvelo en Chrome y vuelve a intentar.' };
 
   // The row is the closest ancestor of the listing link that holds exactly one checkbox.
@@ -37,14 +60,19 @@ async function openAndSelect(page, code) {
     }
     return null;
   }, code);
-  if (!found) return { error: `No encontré el anuncio ${code} en Mercado Libre. Puede que ya esté cerrado.` };
+  if (!found) {
+    if (reusable) return openAndSelect(page, code, { fresh: true });
+    // `notFound` is only true when the panel itself answered "0 publicaciones" on a clean load: a timeout or a
+    // half-loaded page is an error, never proof that the listing is gone.
+    return { error: `No encontré el anuncio ${code} en Mercado Libre. Puede que ya esté cerrado.`, notFound: result === 'empty' };
+  }
   return { box: page.locator(`[id="${found.id}"]`), rowText: found.text };
 }
 
 // Mercado Libre shows the per-row action in the expanded details: "Pausar publicación" while active,
 // "Reactivar publicación" while paused.
 async function readState(page, code) {
-  const found = await openAndSelect(page, code);
+  const found = await openAndSelect(page, code, { fresh: true });
   if (found.error) return { state: 'gone', error: found.error };
   // The "Estado" column of the row says "Pausada" for a paused listing.
   if (/\bPausada\b/.test(found.rowText || '')) return { state: 'paused' };
@@ -88,25 +116,106 @@ async function confirmDialog(page, pattern) {
 
 const DONE = { pausar: 'pausado', eliminar: 'eliminado', reactivar: 'reactivado' };
 
+// Watches the listing's row on the current page, without reloading, until it shows the expected state.
+// Only "paused" and "active" can be read from the row text; any other expectation returns "unknown" at once.
+async function waitForRowState(page, code, expect, timeout) {
+  const patterns = { paused: /\bPausada\b/, active: /\bActiva\b/ };
+  if (!patterns[expect]) return { state: 'unknown' };
+  const ok = await page.waitForFunction(({ code, source }) => {
+    const link = [...document.querySelectorAll('a[href]')].find(a => a.href.includes(`MRD-${code}`) && !a.id.includes('nav'));
+    let row = link;
+    for (let i = 0; row && i < 14; i++, row = row.parentElement) {
+      if (row.querySelectorAll('input[type=checkbox]').length === 1 && row.innerText.includes(`#${code}`)) {
+        return new RegExp(source).test(row.innerText) && !(source.includes('Activa') && /\bPausada\b/.test(row.innerText));
+      }
+    }
+    return false;
+  }, { code, source: patterns[expect].source }, { timeout, polling: 500 }).then(() => true, () => false);
+  return { state: ok ? expect : 'unknown' };
+}
+
+// One Chrome tab and connection per port, kept between actions so a batch loads the Mercado Libre list once instead of
+// once per listing. It closes itself after a quiet minute and is dropped at the first sign of trouble.
+const ACTION_SESSION_IDLE_MS = 60 * 1000;
+const actionSessions = new Map();
+
+async function dropActionSession(port) {
+  const held = actionSessions.get(port);
+  if (!held) return;
+  actionSessions.delete(port);
+  clearTimeout(held.timer);
+  await held.page.close().catch(() => {});
+  await held.browser.close().catch(() => {});
+}
+
+async function acquireActionSession(port) {
+  let held = actionSessions.get(port);
+  if (held && (held.page.isClosed() || !held.browser.isConnected())) {
+    await dropActionSession(port);
+    held = null;
+  }
+  if (!held) {
+    const { browser, context } = await connect(port);
+    held = { browser, page: await context.newPage(), timer: null };
+    actionSessions.set(port, held);
+  }
+  clearTimeout(held.timer);
+  return held;
+}
+
+function releaseActionSession(port) {
+  const held = actionSessions.get(port);
+  if (!held) return;
+  held.timer = setTimeout(() => dropActionSession(port), ACTION_SESSION_IDLE_MS);
+  held.timer.unref?.();
+}
+
+// The toolbar button is off until the selection registers; wait for it briefly instead of a fixed pause.
+async function waitUntilEnabled(button, ms = 1500) {
+  for (let waited = 0; waited < ms && await button.isDisabled(); waited += 100) await button.page().waitForTimeout(100);
+}
+
 async function runAction({ code, port, dryRun, label, buttonName, confirmPattern, expect }) {
-  const { browser, context } = await connect(port);
-  const page = await context.newPage();
+  const { page } = await acquireActionSession(port);
+  // The tab is kept for the next listing only when this one ended cleanly; anything odd closes it.
+  let keep = false;
   try {
     const found = await openAndSelect(page, code);
-    if (found.error) return { ok: false, message: found.error };
+    if (found.error) {
+      // Deleting something Mercado Libre says is not there: the goal is met, so it is not a failure.
+      if (expect === 'gone' && found.notFound) {
+        keep = true;
+        return { ok: true, alreadyGone: true, state: 'gone', message: `El anuncio ${code} ya no aparece en Mercado Libre: ya estaba eliminado.` };
+      }
+      // A clean list that simply lacks the listing leaves the tab fine to reuse; a timeout or captcha does not.
+      keep = Boolean(found.notFound);
+      return { ok: false, message: found.error };
+    }
     const before = found.rowText;
+    // The row already says "Pausada": nothing to click, and the inventory can record it right away.
+    if (expect === 'paused' && /\bPausada\b/.test(before)) {
+      keep = true;
+      return { ok: true, state: 'paused', message: `El anuncio ${code} ya estaba ${DONE[label]}.` };
+    }
     await found.box.check({ force: true });
-    await page.waitForTimeout(250);
     const button = await toolbarButton(page, buttonName);
+    await waitUntilEnabled(button);
+    // The toolbar acts on everything selected, so exactly one row must be: this one.
+    const selected = await page.evaluate(checkedRowCount);
+    if (selected !== 1) {
+      await found.box.uncheck({ force: true }).catch(() => {});
+      return { ok: false, message: `Había ${selected} anuncios seleccionados en Mercado Libre y esperaba 1: no se tocó nada.` };
+    }
     if (await button.isDisabled()) {
       await found.box.uncheck({ force: true }).catch(() => {});
       // A button that is off because the listing is already in the wanted state is a success, not an error.
       const now = await readState(page, code);
-      if (now.state === expect) return { ok: true, state: now.state, message: `El anuncio ${code} ya estaba ${DONE[label]}.` };
+      if (now.state === expect) { keep = true; return { ok: true, state: now.state, message: `El anuncio ${code} ya estaba ${DONE[label]}.` }; }
       return { ok: false, message: `Mercado Libre no permite ${label} este anuncio ahora. Hazlo en Chrome.` };
     }
     if (dryRun) {
       await found.box.uncheck({ force: true });
+      keep = true;
       return { ok: true, dryRun: true, message: `Prueba: el anuncio ${code} está listo para ${label}.` };
     }
     await button.click();
@@ -114,10 +223,10 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
     if (step.dialog && !step.clicked) {
       return { ok: false, message: `Mercado Libre mostró un aviso que no pude confirmar: "${step.text}". Termínalo en Chrome.` };
     }
-    await page.waitForTimeout(1500);
-    // Trust the panel, not the click. Mercado Libre applies the change in the background ("Proceso en curso"),
-    // so read the state again every few seconds before calling it a failure.
-    let after = await readState(page, code);
+    // Trust the panel, not the click. The row usually changes in place within a few seconds, which is far cheaper
+    // than reloading the list; only when it does not, reload and read again every few seconds before calling it a failure.
+    let after = await waitForRowState(page, code, expect, 8000);
+    if (after.state !== expect) after = await readState(page, code);
     for (let attempt = 0; attempt < 10 && after.state !== expect; attempt++) {
       await page.waitForTimeout(3000);
       after = await readState(page, code);
@@ -125,13 +234,12 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
     if (after.state !== expect) {
       return { ok: false, message: `El clic se hizo, pero Mercado Libre muestra el anuncio ${code} como "${after.state}" y esperaba "${expect}". Revísalo en Chrome.` };
     }
+    keep = true;
     return { ok: true, state: after.state, message: `Listo: ${code} ${DONE[label]} en Mercado Libre.`, dialog: step.text || null, before };
   } catch (err) {
     return { ok: false, message: `No se pudo ${label}: ${err.message.split('\n')[0]}` };
   } finally {
-    // A tab that failed stays closed; the page is only a worker, nothing to review.
-    await page.close().catch(() => {});
-    await browser.close();
+    if (keep) releaseActionSession(port); else await dropActionSession(port);
   }
 }
 
