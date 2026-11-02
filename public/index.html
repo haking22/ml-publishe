@@ -105,7 +105,7 @@ async function api(path, body) {
   const res = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'include' } : { credentials: 'include' });
   if (res.status === 401) { location.replace('/login.html'); throw new Error('Sesión vencida'); }
   const data = await res.json().catch(() => ({ error: `Error HTTP ${res.status}` }));
-  if (!res.ok) throw new Error(data.error || `Error HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `Error HTTP ${res.status}`), { data });
   return data;
 }
 
@@ -707,6 +707,14 @@ async function startBulk(action, count) {
     showBulk(action, job);
     await watchBulk(action);
   } catch (err) {
+    // A run already going (started from another tab or device) answers 409 with its job: follow it instead of
+    // leaving a button that looks idle while the server keeps working.
+    if (err.data?.job?.running) {
+      if (start) start.disabled = false;
+      showBulk(action, err.data.job);
+      await watchBulk(action);
+      return;
+    }
     showToast(err.message);
     if (start) { start.disabled = false; start.focus(); }
   }
