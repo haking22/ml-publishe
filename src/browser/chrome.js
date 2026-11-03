@@ -90,6 +90,8 @@ async function connect(port = PORT) {
       return { browser, context: browser.contexts()[0] };
     } catch (err) {
       if (err.name === 'TimeoutError') {
+        // A busy Chrome can miss one try and answer the next, so only a second timeout counts as hung.
+        if (attempt < 2) continue;
         const hung = new Error('Chrome no responde. Ciérralo y vuelve a abrirlo desde la app.');
         hung.chromeUnresponsive = true;
         throw hung;

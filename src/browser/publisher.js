@@ -5,6 +5,8 @@ const sharp = require('sharp');
 const { connect } = require('./chrome');
 const { readCrmImages } = require('./crm');
 const { buildTitle } = require('../backend/services/title');
+const { toPlainText } = require('../backend/services/scraper');
+const { normalizeVideoUrl } = require('../backend/video-url');
 
 const CATEGORY_FOR_TYPE = {
   Apartamento: 'Apartamentos', Penthouse: 'Apartamentos', Casa: 'Casas', Villa: 'Casas',
@@ -57,6 +59,11 @@ function pendingTasks(stage, task) {
 const trace = (...args) => { if (process.env.TRACE) console.log('[trace:publisher]', ...args); };
 
 let lastChoice = null;
+// Fields the user set by hand before for this property type, and those applied during this publication.
+let learnedFixes = [];
+let appliedFixes = [];
+// What the location section held right before it was confirmed, so a fix by the user can be learned.
+let lastLocation = null;
 // Set only by inspection scripts: called with (page, stepName) while a step is on screen.
 let inspector = null;
 
@@ -136,15 +143,121 @@ async function downloadPhotos(images) {
   return files;
 }
 
+// The fields of a form section as the user sees them: text inputs, lists (choice), radio groups and checkboxes,
+// each by its visible label. `invalid` marks what Mercado Libre flags as missing or wrong.
+async function readTaskFields(page, task) {
+  return page.evaluate(task => {
+    const root = document.getElementById(task);
+    if (!root) return [];
+    const text = node => (node?.innerText || node?.textContent || '').replace(/\s+/g, ' ').trim();
+    const byIds = (ids, skip) => String(ids || '').split(/\s+/).filter(id => id && id !== skip).map(id => text(document.getElementById(id))).filter(Boolean).join(' ');
+    const labelOf = el => el.getAttribute('aria-label') || byIds(el.getAttribute('aria-labelledby'), el.id)
+      || (el.id && text(document.querySelector(`label[for="${CSS.escape(el.id)}"]`))) || text(el.closest('label')) || el.getAttribute('placeholder') || '';
+    const groupOf = el => {
+      const group = el.closest('[role=radiogroup], fieldset');
+      return group ? group.getAttribute('aria-label') || byIds(group.getAttribute('aria-labelledby')) || text(group.querySelector('legend')) : el.name || '';
+    };
+    // A list's button shows its value; its label is the form control's own <label>.
+    const choiceLabel = el => el.getAttribute('aria-label') || text(el.closest('[class*="dropdown"], [class*="form-control"]')?.querySelector('label')) || byIds(el.getAttribute('aria-labelledby'), el.id);
+    const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    const fields = [];
+    const add = (kind, label, value, el) => {
+      label = String(label || '').slice(0, 120);
+      if (label) fields.push({ kind, label, value: String(value ?? '').slice(0, 200), invalid: el.getAttribute('aria-invalid') === 'true' });
+    };
+    for (const el of root.querySelectorAll('input, textarea')) {
+      if (['hidden', 'file', 'submit', 'button'].includes(el.type)) continue;
+      if (el.type === 'checkbox') add('check', labelOf(el), el.checked ? 'sí' : 'no', el);
+      else if (el.type === 'radio') { if (el.checked) add('radio', groupOf(el), labelOf(el), el); }
+      else if (visible(el)) add('text', labelOf(el), el.value, el);
+    }
+    for (const el of root.querySelectorAll('[role=radio][aria-checked="true"]')) add('radio', groupOf(el), labelOf(el) || text(el), el);
+    for (const el of root.querySelectorAll('button[aria-haspopup], [role=combobox]:not(input)')) {
+      if (visible(el)) add('choice', choiceLabel(el), text(el), el);
+    }
+    return fields;
+  }, task);
+}
+
+// Only choices carry over to another property: typed text (title, price, areas) belongs to the property it was written for.
+const LEARNABLE_KINDS = new Set(['choice', 'radio', 'check']);
+
+// What the user changed in a section between the failure (`before`) and their Continuar (`after`).
+function fieldChanges(before, after) {
+  if (!Array.isArray(before) || !Array.isArray(after)) return [];
+  const was = new Map(before.map(f => [`${f.kind}|${f.label}`, f.value]));
+  return after
+    .filter(f => LEARNABLE_KINDS.has(f.kind) && f.label && f.value && !/^(Elegir|Seleccionar|Escribe)/i.test(f.value))
+    .filter(f => was.get(`${f.kind}|${f.label}`) !== f.value)
+    .map(({ kind, label, value }) => ({ kind, label, value }));
+}
+
+// Sets one learned field in the section. Returns false when the field or the option is not there.
+async function applyFix(page, task, fix) {
+  const root = page.locator(`[id="${task}"]`);
+  if (fix.kind === 'check') {
+    const box = root.getByRole('checkbox', { name: fix.label }).first();
+    if (!(await box.count())) return false;
+    await box.setChecked(fix.value === 'sí', { force: true });
+    return true;
+  }
+  if (fix.kind === 'radio') {
+    const group = root.getByRole('radiogroup', { name: fix.label }).first();
+    const radio = ((await group.count()) ? group : root).getByRole('radio', { name: fix.value, exact: true }).first();
+    if (!(await radio.count())) return false;
+    await radio.check({ force: true }).catch(() => radio.click());
+    return true;
+  }
+  if (fix.kind === 'choice') {
+    const trigger = root.getByRole('button', { name: fix.label }).or(root.getByRole('combobox', { name: fix.label })).first();
+    if (!(await trigger.count())) return false;
+    await trigger.click();
+    const listId = await trigger.getAttribute('aria-controls');
+    const option = (listId ? page.locator(`[id="${listId}"]`) : page).getByRole('option', { name: fix.value, exact: true }).first();
+    await option.waitFor({ timeout: 3000 }).catch(() => {});
+    if (!(await option.count())) {
+      await page.keyboard.press('Escape');
+      return false;
+    }
+    await option.click();
+    await page.waitForTimeout(300);
+    return true;
+  }
+  return false;
+}
+
+// When a section will not confirm, applies what the user set by hand for this property type before. True when something changed.
+async function tryLearnedFixes(page, task) {
+  const fixes = learnedFixes.filter(f => f.task === task);
+  if (!fixes.length) return false;
+  const now = await readTaskFields(page, task).catch(() => []);
+  let changed = false;
+  for (const fix of fixes) {
+    if (now.some(f => f.kind === fix.kind && f.label === fix.label && f.value === fix.value)) continue;
+    if (await applyFix(page, task, fix).catch(() => false)) {
+      trace('learned fix applied', task, JSON.stringify(fix));
+      appliedFixes.push(fix);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 async function confirmTask(page, task, label) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
   await btn.waitFor({ timeout: 15000 });
   for (let i = 0; i < 20 && await btn.isDisabled(); i++) await page.waitForTimeout(250);
-  const disabled = await btn.isDisabled();
+  let disabled = await btn.isDisabled();
+  if (disabled && await tryLearnedFixes(page, task)) disabled = await continueBlocked(page, task, 4000);
   trace('confirm', task, disabled ? 'continuar DISABLED' : 'continuar active, clicking', page.url().slice(0, 120));
   if (disabled) {
-    const err = new StopError(`No se pudo confirmar "${label}": Mercado Libre pide un dato que falta. Complétalo en Chrome.`);
+    // The section as it stood, so a fix the user makes in Chrome can be compared and learned.
+    const fields = await readTaskFields(page, task).catch(() => []);
+    const missing = [...new Set(fields.filter(f => f.invalid).map(f => f.label))];
+    const what = missing.length ? `"${missing.join('", "')}"` : 'un dato que falta';
+    const err = new StopError(`No se pudo confirmar "${label}": Mercado Libre pide ${what}. Complétalo en Chrome y pulsa Continuar: la app aprende lo que cambies.`);
     err.task = task;
+    err.before = fields.map(({ kind, label, value }) => ({ kind, label, value }));
     if (lastChoice?.options.length) err.choice = lastChoice;
     throw err;
   }
@@ -242,7 +355,7 @@ async function pickLoose(page, trigger, wanted) {
 }
 
 // When the address does not give Mercado Libre the city or neighborhood, it asks for them in a "Necesitamos un dato más" dialog.
-async function fillMissingLocation(page, property) {
+async function fillMissingLocation(page, property, learned = null) {
   const { sector, city } = property.location;
   const isEmpty = async trigger => {
     const btn = page.locator(trigger);
@@ -259,16 +372,19 @@ async function fillMissingLocation(page, property) {
   // The state comes first: with Estado empty, Mercado Libre keeps Ciudad and Barrio locked.
   if (await isEmpty('#state-trigger')) {
     asked = true;
-    if (!(await pickLoose(page, '#state-trigger', city))) throw askUser('el estado', city);
+    const state = learned?.state || city;
+    if (!(await pickLoose(page, '#state-trigger', state))) throw askUser('el estado', state);
   }
   if (await isEmpty('#city-trigger')) {
     asked = true;
-    if (!(await pickLoose(page, '#city-trigger', city))) throw askUser('la ciudad', city);
+    const mlCity = learned?.city || city;
+    if (!(await pickLoose(page, '#city-trigger', mlCity))) throw askUser('la ciudad', mlCity);
   }
   // The neighborhood only when Mercado Libre still blocks Continuar: if Continuar is already enabled, leave it empty.
   if (await isEmpty('#neighborhood-trigger') && await continueBlocked(page, 'location_task')) {
     asked = true;
-    if (!sector || !(await pickLoose(page, '#neighborhood-trigger', sector))) throw askUser('el barrio', sector || '(Plusval no da sector)');
+    const barrio = learned?.neighborhood || sector;
+    if (!barrio || !(await pickLoose(page, '#neighborhood-trigger', barrio))) throw askUser('el barrio', barrio || '(Plusval no da sector)');
   }
   return asked;
 }
@@ -290,6 +406,30 @@ async function confirmLockedLocation(page) {
   return true;
 }
 
+// The location as the form shows it: the address and the Estado, Ciudad and Barrio fields ("Escribe …" means empty).
+async function readLocation(page) {
+  const field = async selector => {
+    const btn = page.locator(selector).first();
+    if (!(await btn.count()) || !(await btn.isVisible().catch(() => false))) return null;
+    const text = (await btn.innerText().catch(() => '')).trim();
+    return text && !/^Escribe /i.test(text) ? text : null;
+  };
+  const address = (await page.getByPlaceholder(ADDRESS_PLACEHOLDER).inputValue().catch(() => '')).trim();
+  return { address: address || null, state: await field('#state-trigger'), city: await field('#city-trigger'), neighborhood: await field('#neighborhood-trigger') };
+}
+
+// The user fixed Ubicación in Chrome: keep what they set and confirm it (the "Necesitamos un dato más" dialog and the section).
+async function resumeLocation(page) {
+  lastLocation = await readLocation(page);
+  trace('location fixed by the user', JSON.stringify(lastLocation));
+  await showExactAddress(page);
+  if (!(await confirmLockedLocation(page))) {
+    const err = new StopError('Ubicación sigue incompleta: Mercado Libre pide un dato que falta. Complétalo en Chrome y pulsa Continuar otra vez.');
+    err.task = 'location_task';
+    throw err;
+  }
+}
+
 // True when Continuar stays disabled after the wait (8 s: slow neighborhood lists such as Gazcue unlock several seconds after the city).
 async function continueBlocked(page, task, patienceMs = 8000) {
   const btn = page.locator(`#task-footer__primary-button--${task}`);
@@ -298,8 +438,22 @@ async function continueBlocked(page, task, patienceMs = 8000) {
   return btn.isDisabled();
 }
 
+const NEW_LISTING_URL = 'https://www.mercadolibre.com.do/syi/core/list';
+
+async function openNewListingUrl(page) {
+  try {
+    await page.goto(NEW_LISTING_URL, { waitUntil: 'domcontentloaded' });
+  } catch (err) {
+    if (!/ERR_ABORTED/.test(err.message)) throw err;
+    // A blank tab sometimes gets every jump to the form aborted, for minutes, until it has loaded Mercado Libre once.
+    trace('new listing aborted, loading the home page first');
+    await page.goto('https://www.mercadolibre.com.do/', { waitUntil: 'domcontentloaded' });
+    await page.goto(NEW_LISTING_URL, { waitUntil: 'domcontentloaded' });
+  }
+}
+
 async function startNewListing(page) {
-  await page.goto('https://www.mercadolibre.com.do/syi/core/list', { waitUntil: 'domcontentloaded' });
+  await openNewListingUrl(page);
   const resume = page.getByText('Iniciar nueva publicación');
   const inmuebles = page.getByText('Inmuebles', { exact: true }).first();
   // Either the "start a new listing" prompt or the category list shows first; a login page shows neither.
@@ -313,11 +467,11 @@ async function startNewListing(page) {
   await page.waitForURL(/publicar-inmueble/, { timeout: 20000 });
 }
 
-async function chooseCategory(page, property) {
+async function chooseCategory(page, property, timeout = undefined) {
   const category = CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
-  await page.getByText(category, { exact: true }).first().click();
-  await page.getByText(property.operation || 'Venta', { exact: true }).first().click();
-  await page.getByRole('button', { name: 'Confirmar' }).click();
+  await page.getByText(category, { exact: true }).first().click({ timeout });
+  await page.getByText(property.operation || 'Venta', { exact: true }).first().click({ timeout });
+  await page.getByRole('button', { name: 'Confirmar' }).click({ timeout });
   await page.waitForURL(/list-step-one/, { timeout: 20000 });
   await page.locator('#location_task').waitFor({ timeout: 5000 }).catch(() => {});
   return category;
@@ -374,22 +528,26 @@ async function showExactAddress(page) {
   }
 }
 
-// `chosenAddress` is a suggestion the user picked in the app after none matched: select exactly that one.
-async function fillLocation(page, property, chosenAddress = null) {
+// `chosenAddress` is the address the user picked or typed in the app after none matched: only that one is tried.
+// `learned` is what the user set before for the same Plusval sector and city: tried first, then the usual search.
+async function fillLocation(page, property, chosenAddress = null, learned = null) {
   const { sector, city } = property.location;
   const input = page.getByPlaceholder(ADDRESS_PLACEHOLDER);
   const options = page.locator('[role=listbox] li, [role=listbox] [role=option]');
   let suggestion = null;
   const seen = [];
+  const wanted = chosenAddress || learned?.address || null;
+  // The exact suggestion first; text the user typed only has to name it ("Res. Lucerna" finds "Residencial Lucerna, Santo Domingo Este").
+  const exact = text => normalizeText(text) === normalizeText(wanted);
+  const named = text => suggestionMatches(text, String(wanted).split(',')[0], city);
+  const auto = text => suggestionMatches(text, sector, city);
   // Mercado Libre finds "Costa Verde" but not "Independencia - Costa Verde": search each part of the sector, most specific first.
   const parts = String(sector || '').split('-').map(p => p.trim()).filter(Boolean).reverse();
-  const matches = chosenAddress
-    ? text => normalizeText(text) === normalizeText(chosenAddress)
-    : text => suggestionMatches(text, sector, city);
-  const queries = chosenAddress
-    ? [chosenAddress, chosenAddress.split(',')[0].trim()]
-    : [...parts, [sector, city].filter(Boolean).join(', '), city];
-  for (const query of queries.filter(Boolean)) {
+  const searches = [
+    ...(wanted ? [wanted, wanted.split(',')[0].trim()].map(query => ({ query, tests: [exact, named] })) : []),
+    ...(chosenAddress ? [] : [...parts, [sector, city].filter(Boolean).join(', '), city].map(query => ({ query, tests: [auto] })))
+  ];
+  for (const { query, tests } of searches.filter(s => s.query)) {
     await input.click();
     await input.fill('');
     await input.fill(query);
@@ -402,35 +560,42 @@ async function fillLocation(page, property, chosenAddress = null) {
     const texts = [];
     for (let i = 0; i < count; i++) texts.push((await options.nth(i).innerText()).trim());
     seen.push(...texts);
-    if (texts.some(matches)) {
+    for (const matches of tests) {
+      if (!texts.some(matches)) continue;
       // The list can re-render and close between reading it and clicking. Re-read it and retry the same option
       // before searching again: moving on dropped a valid match whose click had only failed once.
       suggestion = await clickSuggestion(options, matches);
       if (suggestion) break;
     }
+    if (suggestion) break;
   }
   if (!suggestion && chosenAddress) {
-    throw new StopError(`No pude seleccionar "${chosenAddress}" en Mercado Libre. Elígela en Chrome y pulsa Continuar.`);
+    const err = new StopError(`No pude seleccionar "${chosenAddress}" en Mercado Libre. Elígela en Chrome y pulsa Continuar.`);
+    err.task = 'location_task';
+    if (seen.length) err.choice = { field: 'dirección', wanted: chosenAddress, options: [...new Set(seen)] };
+    throw err;
   }
   if (!suggestion) {
     const target = [sector, city].filter(Boolean).join(', ');
     const err = new StopError(seen.length
       ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta de la lista.`
       : `Mercado Libre no sugirió ninguna dirección para "${target}". Escríbela en Chrome.`);
+    err.task = 'location_task';
     if (seen.length) err.choice = { field: 'dirección', wanted: target, options: [...new Set(seen)] };
     throw err;
   }
   await page.waitForTimeout(1000);
   await inspector?.(page, 'Ubicación');
 
-  const target = LOCATION_FOR_CITY[city];
+  const target = learned?.state && learned?.city ? [learned.state, learned.city] : LOCATION_FOR_CITY[city];
   if (target) {
     await pickFromDialog(page, '#state-trigger', target[0]);
     await pickFromDialog(page, '#city-trigger', target[1]);
   }
   // Confirming the "Necesitamos un dato más" dialog leaves the usual Continuar still to press.
-  if (await fillMissingLocation(page, property)) await confirmTask(page, 'location_task', 'Ubicación');
+  if (await fillMissingLocation(page, property, learned)) await confirmTask(page, 'location_task', 'Ubicación');
   await showExactAddress(page);
+  lastLocation = await readLocation(page);
   await confirmTask(page, 'location_task', 'Ubicación');
   return suggestion;
 }
@@ -685,7 +850,8 @@ async function fillDescription(page, property) {
     await description.waitFor({ timeout: 600 }).catch(() => {});
   }
   await inspector?.(page, 'Descripción');
-  await description.fill(`${property.description}\n\nID: ${property.id}`);
+  // Cleaned again here so a description saved before toPlainText merged accents also goes through.
+  await description.fill(`${toPlainText(property.description)}\n\nID: ${property.id}`);
   await confirmTask(page, 'description_task', 'Descripción');
   await fillVideo(page, property.videoUrl);
   await goToPricing(page);
@@ -709,7 +875,7 @@ async function fillText(page, property) {
   const title = page.locator('#title_input');
   await title.waitFor({ timeout: 15000 });
   await inspector?.(page, 'Título');
-  await title.fill(buildTitle(property).slice(0, 200));
+  await title.fill(toPlainText(buildTitle(property)).slice(0, 200));
   await confirmTask(page, 'title_task', 'Título');
   await fillDescription(page, property);
 }
@@ -784,7 +950,8 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   inspector = options.inspect || null;
   const phone = String(userProfile?.phone || process.env.SELLER_PHONE || '').replace(/\D/g, '');
   if (!phone) throw new Error('Agrega tu celular en tu perfil antes de publicar.');
-  property = { ...property, videoUrl: String(userProfile?.video_url || '') };
+  // Normalized again here so a Shorts link saved before the conversion existed is also published as watch?v=.
+  property = { ...property, videoUrl: normalizeVideoUrl(userProfile?.video_url) || '' };
   // Without a price the listing would go up at $0: stop before opening any form.
   if (!(Number(property.price) > 0)) {
     return { published: false, stopped: true, steps: [], message: `Plusval no da precio para la propiedad ${property.id}. Agrégalo en Plusval; no se publica a $0.` };
@@ -819,10 +986,22 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   // Hold that error, upload the photos, and only then try Ubicación again.
   let lockedLocation = null;
   const runners = {
-    'Categoría': async () => steps.push(`Categoría: ${await chooseCategory(page, property)} > ${property.operation || 'Venta'}`),
+    'Categoría': async () => {
+      let category;
+      try {
+        category = await chooseCategory(page, property, warmed ? 8000 : undefined);
+      } catch (err) {
+        if (!warmed) throw err;
+        // A tab opened ahead can go stale while it waits: the category list shows but no longer answers. Reopen the form once.
+        trace('warm tab stale, reopening the form', err.message.split('\n')[0]);
+        await startNewListing(page);
+        category = await chooseCategory(page, property);
+      }
+      steps.push(`Categoría: ${category} > ${property.operation || 'Venta'}`);
+    },
     'Ubicación': async () => {
       try {
-        steps.push(`Ubicación: ${await fillLocation(page, property)}`);
+        steps.push(`Ubicación: ${await fillLocation(page, property, options.resume?.chosenAddress || null, learned)}`);
       } catch (err) {
         if (!(err instanceof StopError) || err.task !== 'location_task') throw err;
         trace('location locked, uploading photos first');
@@ -839,6 +1018,17 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     'Precio y contacto': async () => { await fillPriceAndContact(page, property, phone); steps.push('Precio y contacto'); }
   };
   const middle = Object.keys(runners);
+  // What the user set for this Plusval sector before; `locationFixed` says this time the user fixed Ubicación.
+  const learned = options.learnedLocation || null;
+  // Only a fix the user asked for is learned: a batch's automatic retry of Ubicación is not the user's answer.
+  const locationFixed = !!options.userFix && options.resume?.stage === 'Ubicación' && (resumed || !!options.resume.chosenAddress);
+  lastLocation = null;
+  learnedFixes = Array.isArray(options.learnedFixes) ? options.learnedFixes : [];
+  appliedFixes = [];
+  // Fields the user changed by hand in Chrome to unlock the stopped section (Ubicación has its own memory).
+  let fixed = [];
+  const outcome = link => ({ published: true, steps, url: link, location: lastLocation, locationFixed, usedLearned: !!learned && !locationFixed,
+    learnedFixes: fixed, usedFixes: appliedFixes });
   try {
     let next = 0;
     const resume = options.resume;
@@ -847,10 +1037,19 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       await page.bringToFront();
       stage(resume.stage);
       if (resume.chosenAddress && resume.stage === 'Ubicación') {
-        // The user picked one of Mercado Libre's suggestions in the app: select it here and finish the location.
-        steps.push(`Ubicación (elegida): ${await fillLocation(page, property, resume.chosenAddress)}`);
+        // The user picked or typed the address in the app: select it here and finish the location.
+        steps.push(`Ubicación (elegida): ${await fillLocation(page, property, resume.chosenAddress, learned)}`);
+      } else if (resume.stage === 'Ubicación' && options.userFix) {
+        // The user fixed Ubicación in Chrome: confirm what they set and carry on with the rest of the form.
+        await resumeLocation(page);
+        steps.push('Ubicación (corregida en Chrome)');
       } else {
+        // Read before confirming: Continuar closes the section.
+        const [first] = pendingTasks(resume.stage, resume.task);
+        const after = options.userFix && resume.before ? await readTaskFields(page, first).catch(() => null) : null;
         await resumeStage(page, property, phone, resume);
+        if (after) fixed = fieldChanges(resume.before, after).map(f => ({ ...f, task: first }));
+        if (fixed.length) trace('fix learned from the user', JSON.stringify(fixed));
         steps.push(`${resume.stage} (reanudado)`);
       }
       next = middle.indexOf(resume.stage) + 1;
@@ -873,22 +1072,24 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     await page.waitForURL(/congrats/, { timeout: 30000 });
     const link = await page.locator('a', { hasText: 'Ver publicación' }).first().getAttribute('href').catch(() => null);
     await page.close().catch(() => {});
-    return { published: true, steps, url: link };
+    return outcome(link);
   } catch (err) {
     await page.bringToFront().catch(() => {});
     // The click on Publicar can succeed even when the confirmation page loads late: count it as published, never retry it.
     if (currentStage === 'Publicando' && /congrats/.test(page.url())) {
       const link = await page.locator('a', { hasText: 'Ver publicación' }).first().getAttribute('href').catch(() => null);
       trace('published after late confirmation', page.url().slice(0, 120));
-      return { published: true, steps, url: link };
+      return outcome(link);
     }
-    const where = { stage: currentStage, task: err.task, form: formIdOf(page.url()) };
+    const where = { stage: currentStage, task: err.task, form: formIdOf(page.url()), ...(err.before ? { before: err.before } : {}) };
     trace('failure', JSON.stringify({ where, error: err.message.split('\n')[0], kind: err instanceof StopError ? 'StopError' : 'Error', stack: String(err.stack || '').split('\n').slice(1, 3).join(' <- ').trim() }));
     // A captcha makes every later step time out; say what really happened and leave the tab open.
     if (/captcha/i.test(page.url())) {
       return { published: false, stopped: true, captcha: true, steps, resume: where, message: 'Mercado Libre pidió un captcha. Resuélvelo en la pestaña de Chrome que quedó abierta y vuelve a intentar.' };
     }
     if (err instanceof StopError) return { published: false, stopped: true, steps, resume: where, message: err.message, choice: err.choice };
+    // A category page that failed has no form to review, and left open it would be taken as the next publication's warm tab.
+    if (!where.form && /\/publicar-inmueble\/?(\?.*)?$/.test(page.url())) await page.close().catch(() => {});
     console.error(`Publicación falló tras [${steps.join(' → ') || 'inicio'}]: ${err.message.split('\n')[0]}`);
     // Keep the real cause in the message: the generic text alone hides what failed (it was only in the server console).
     const cause = err.message.split('\n')[0].slice(0, 160);
@@ -901,4 +1102,4 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
 }
 
-module.exports = { publishProperty, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };
+module.exports = { publishProperty, readLocation, fieldChanges, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };

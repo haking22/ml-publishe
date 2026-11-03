@@ -39,6 +39,22 @@ async function main() {
     }
   }
 
+  // How the failures of the last 30 days were solved, so a fix done by hand can become a fix in the publisher.
+  const { rows: solved } = await db.query(
+    `SELECT DISTINCT ON (property_id) property_id, stage, message, resolution, resolved_from_stage, chosen_address, resolution_note, resolved_at
+     FROM publish_errors WHERE status = 'resuelto' AND resolution IS NOT NULL AND resolved_at > NOW() - INTERVAL '30 days'
+     ORDER BY property_id, resolved_at DESC, occurred_at DESC`
+  );
+  lines.push('', `## Cómo se resolvieron (últimos 30 días): ${solved.length}`, '');
+  if (solved.length) {
+    const cell = text => String(text || '').replace(/\|/g, '/').replace(/\n/g, ' ');
+    lines.push('| Propiedad | Falló en | Mensaje | Resolución | Dirección elegida | Nota |', '| --- | --- | --- | --- | --- | --- |');
+    for (const r of solved.sort((a, b) => new Date(b.resolved_at) - new Date(a.resolved_at))) {
+      const how = r.resolved_from_stage ? `${r.resolution} desde ${r.resolved_from_stage}` : r.resolution;
+      lines.push(`| ${r.property_id} | ${cell(r.stage)} | ${cell(r.message)} | ${cell(how)} | ${cell(r.chosen_address)} | ${cell(r.resolution_note)} |`);
+    }
+  }
+
   fs.mkdirSync(REPORTS, { recursive: true });
   const file = path.join(REPORTS, `errores-${day}.md`);
   fs.writeFileSync(file, lines.join('\n') + '\n');

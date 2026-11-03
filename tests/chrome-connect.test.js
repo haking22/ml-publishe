@@ -33,3 +33,23 @@ test('a Chrome that answers HTTP but never connects is reported as hung, quickly
   });
   assert.ok(Date.now() - started < 5000, 'it does not wait the 30 s default');
 });
+
+test('a Chrome that misses one try and answers the next connects without an error', async () => {
+  const { chromium } = require('playwright');
+  const { connect } = require('../src/browser/chrome');
+  const context = {};
+  const original = chromium.connectOverCDP;
+  let tries = 0;
+  chromium.connectOverCDP = async () => {
+    tries++;
+    if (tries === 1) throw Object.assign(new Error('Timeout'), { name: 'TimeoutError' });
+    return { contexts: () => [context] };
+  };
+  try {
+    const connected = await connect(port);
+    assert.equal(connected.context, context);
+    assert.equal(tries, 2);
+  } finally {
+    chromium.connectOverCDP = original;
+  }
+});

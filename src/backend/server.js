@@ -13,8 +13,10 @@ const { pauseListing, deleteListing, mlCodeFromUrl, readActiveListings, readList
 const { syncInventory } = require('./services/ml-sync');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
 const registry = require('./registry');
-const { recordError, resolveErrors } = require('./publish-errors');
+const { recordError, resolveErrors, listPendingErrors } = require('./publish-errors');
 const { recordTimings } = require('./publish-timings');
+const { findLearnedLocation, learnLocation, countUse } = require('./location-memory');
+const { findLearnedFixes, learnFixes, countFixUses } = require('./fix-memory');
 
 const auth = require('./auth');
 const { normalizeVideoUrl } = require('./video-url');
@@ -182,17 +184,48 @@ async function requireSession(user) {
   if (!(await chrome.isLoggedIn(chrome.portFor(user)))) throw new Error('Abre Chrome e inicia sesión en Mercado Libre primero');
 }
 
+// A location the user fixed is learned for the next property in the same Plusval sector; a learned one that worked counts a use.
+async function rememberLocation(user, property, result) {
+  if (result.locationFixed) await learnLocation(property.location, result.location, user, property.id).catch(console.error);
+  else if (result.usedLearned) await countUse(property.location).catch(console.error);
+  // Any other field the user changed by hand is learned for the next property of the same type.
+  if (result.learnedFixes?.length) await learnFixes(property.propertyType, result.learnedFixes, user, property.id).catch(console.error);
+  if (result.usedFixes?.length) await countFixUses(property.propertyType, result.usedFixes).catch(console.error);
+}
+
+// Where a failed batch item stopped, as the page sends it back to continue that same form after the batch.
+function resumeFrom(body) {
+  if (!body || typeof body.stage !== 'string') return null;
+  const text = value => (typeof value === 'string' && value ? value.slice(0, 300) : undefined);
+  // The section's fields when it failed, to learn what the user changed.
+  const before = Array.isArray(body.before)
+    ? body.before.slice(0, 80).filter(f => f && typeof f.label === 'string')
+      .map(f => ({ kind: text(f.kind), label: f.label.slice(0, 120), value: typeof f.value === 'string' ? f.value.slice(0, 200) : '' }))
+    : undefined;
+  return { stage: body.stage, task: text(body.task), form: text(body.form) || null, chosenAddress: text(body.chosenAddress), ...(before ? { before } : {}) };
+}
+
 app.post('/api/ml/publish', async (req, res) => {
   const user = auth.currentUser(req);
   const property = await scrapeProperty(String(req.body?.url || ''));
   await requireSession(user);
   const userProfile = await auth.getUserProfile(user);
+  const resume = resumeFrom(req.body?.resume);
+  // A fix of a pending failure: a new failure is kept as pending too, and a success says how it was solved.
+  const fix = req.body?.fix === true;
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 1000) : '';
+  const keepFailure = (where, message, choice) => (fix
+    ? recordError(user, 'corrección', property.id, where?.stage ?? null, message, { ...where, choice, title: property.title }).catch(console.error)
+    : null);
 
   await registry.exclusive(async () => {
     const send = startStream(res);
     try {
       if (await registry.isPublishedByUser(property.id, user)) throw new Error('Ya publicaste esta propiedad');
-      const result = await publishProperty(property, progress => send({ type: 'progress', ...progress }), userProfile, chrome.portFor(user));
+      const learnedLocation = await findLearnedLocation(property.location).catch(() => null);
+      const learnedFixes = await findLearnedFixes(property.propertyType).catch(() => []);
+      const result = await publishProperty(property, progress => send({ type: 'progress', ...progress }), userProfile, chrome.portFor(user),
+        { resume, learnedLocation, learnedFixes, userFix: fix });
       if (result.published) {
         try {
           await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
@@ -201,17 +234,44 @@ app.post('/api/ml/publish', async (req, res) => {
           // The listing exists on Mercado Libre; say so instead of letting it look unpublished.
           throw new Error(`Se publicó en Mercado Libre (${result.url}) pero no se pudo registrar. Revisa el inventario antes de reintentar.`);
         }
+        await rememberLocation(user, property, result);
+        await resolveErrors(user, property.id, {
+          resolution: fix && resume?.form ? 'continuada' : 'nuevo intento',
+          fromStage: resume?.stage, chosenAddress: resume?.chosenAddress, note, mlUrl: result.url
+        }).catch(console.error);
+      } else if (!result.dryRun) {
+        await keepFailure(result.resume, result.message, result.choice);
       }
       send({ type: 'result', ...result });
     } catch (err) {
       console.error(err);
-      send({ type: 'error', error: err.message });
+      if (err.resume) await keepFailure(err.resume, err.message);
+      // A failure that came from a step still says where it stopped, so the page can offer to continue it again.
+      send({ type: 'error', error: err.message, resume: err.resume });
     }
     res.end();
   });
 });
 
+// Failures still to fix, so they survive a reload of the page or a new batch.
+app.get('/api/ml/errors/pending', async (req, res) => {
+  res.json({ pending: await listPendingErrors(auth.currentUser(req)) });
+});
+
+// Closes a failure that was solved outside the app (published by hand in Chrome) or that will not be published.
+app.post('/api/ml/errors/close', async (req, res) => {
+  const resolution = ['publicada a mano', 'descartada'].includes(req.body?.resolution) ? req.body.resolution : null;
+  const propertyId = String(req.body?.propertyId || '').trim();
+  if (!resolution || !propertyId) return res.status(400).json({ error: 'Indica la propiedad y cómo se resolvió' });
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 1000) : '';
+  await resolveErrors(auth.currentUser(req), propertyId, { resolution, note });
+  res.json({ ok: true });
+});
+
+// One request publishes at most a tanda of 50; the page sends a longer list as consecutive tandas.
 const MAX_BATCH = 50;
+// How many missing properties "Ver lo que falta" lists at once.
+const MAX_LIST = 2000;
 const PAUSE_BETWEEN_MS = 300;
 // Breathing room before the automatic retry of a stalled publication.
 const AUTO_RETRY_PAUSE_MS = Number(process.env.AUTO_RETRY_PAUSE_MS) || 2000;
@@ -250,17 +310,13 @@ app.post('/api/ml/batch/count', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'No estás loggeado' });
   const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
   try {
-    const plan = await resolveBatch(user, req.body?.source, MAX_BATCH, published);
+    const plan = await resolveBatch(user, req.body?.source, MAX_LIST, published);
     res.json({ count: plan.ids.length, skipped: plan.skipped.length, ids: plan.ids });
   } catch (err) {
     res.json({ count: 0, error: err.message });
   }
 });
 
-const DECISION_TIMEOUT_MS = 30 * 60 * 1000;
-const pendingDecisions = new Map();
-// The suggestion the user picked for a retry, keyed by batch: handed to the publisher so it selects exactly that one.
-const chosenAnswers = new Map();
 // Running batches by id, so Detener can stop one explicitly instead of relying on the connection closing.
 const activeBatches = new Map();
 
@@ -271,40 +327,6 @@ app.post('/api/ml/batch/stop', (req, res) => {
   if (!batch || batch.owner !== user) return res.status(404).json({ error: 'No hay un lote activo con ese id' });
   batch.stop();
   res.json({ ok: true });
-});
-
-const normalizeAnswer = text => String(text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
-
-function waitForDecision(batchId, owner, choice) {
-  return new Promise(resolve => {
-    const finish = action => {
-      clearTimeout(timer);
-      pendingDecisions.delete(batchId);
-      resolve(action);
-    };
-    const timer = setTimeout(() => finish('stop'), DECISION_TIMEOUT_MS);
-    pendingDecisions.set(batchId, { owner, choice, finish });
-  });
-}
-
-app.post('/api/ml/batch/decision', (req, res) => {
-  const user = auth.currentUser(req);
-  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
-  const pending = pendingDecisions.get(String(req.body?.batchId || ''));
-  if (!pending || pending.owner !== user) return res.status(404).json({ error: 'No hay una decisión pendiente' });
-  const action = ['continue', 'retry'].includes(req.body?.action) ? req.body.action : 'stop';
-  if (process.env.TRACE) console.log('[trace:server]', JSON.stringify({ type: 'decision-received', action, hasAnswer: !!req.body?.answer, wantsChoice: !!pending.choice }));
-  if (action === 'retry' && pending.choice) {
-    const answer = normalizeAnswer(req.body?.answer);
-    // Either the user already typed it in Chrome (the wanted text), or picked one of Mercado Libre's suggestions here.
-    const picked = (pending.choice.options || []).find(o => normalizeAnswer(o) === answer);
-    if (!picked && answer !== normalizeAnswer(pending.choice.wanted)) {
-      return res.status(400).json({ error: `Elige una de las opciones de Mercado Libre o escribe exactamente "${pending.choice.wanted}" para reintentar` });
-    }
-    if (picked) chosenAnswers.set(String(req.body.batchId), picked);
-  }
-  pending.finish(action);
-  res.json({ ok: true, action });
 });
 
 app.post('/api/ml/batch', async (req, res) => {
@@ -320,7 +342,7 @@ app.post('/api/ml/batch', async (req, res) => {
 
   const userProfile = await auth.getUserProfile(user);
 
-  // The batch itself does not hold the queue: each publication takes it, so a pending decision never blocks other actions.
+  // The batch itself does not hold the queue: each publication takes it, so other actions can run between listings.
   await (async () => {
     const rawSend = startStream(res);
     const send = evt => {
@@ -331,13 +353,11 @@ app.post('/api/ml/batch', async (req, res) => {
     let cancelled = closedEarly, stopped = false;
     activeBatches.set(batchId, {
       owner: user,
-      stop: () => { stopped = true; pendingDecisions.get(batchId)?.finish('stop'); }
+      stop: () => { stopped = true; }
     });
     res.on('close', () => {
       cancelled = !res.writableFinished;
       activeBatches.delete(batchId);
-      chosenAnswers.delete(batchId);
-      pendingDecisions.get(batchId)?.finish('stop');
     });
     send({ type: 'plan', batchId, ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
 
@@ -359,12 +379,17 @@ app.post('/api/ml/batch', async (req, res) => {
       const files = await ready?.then(r => r.photos).catch(() => null);
       if (files?.length) await fs.rm(path.dirname(files[0]), { recursive: true, force: true }).catch(() => {});
     };
+    // Titles read from Plusval, kept with a failure so the pending list names the property.
+    const titles = new Map();
     // `ready` is the prepared property (first try only); `marks` collects when each stage started.
     const attempt = async (index, id, resume, ready, marks) => {
       try {
         if (await registry.isPublishedByUser(id, user)) return { skipped: true };
         const { property, photos } = await (ready || scrapeProperty(propertyUrl(id)).then(p => ({ property: p, photos: null })));
+        titles.set(id, property.title);
         send({ type: 'item-info', index, id, title: property.title });
+        const learnedLocation = await findLearnedLocation(property.location).catch(() => null);
+        const learnedFixes = await findLearnedFixes(property.propertyType).catch(() => []);
         marks.push(['En cola', Date.now()]);
         // Check again once the queue is ours: a stop pressed while waiting (scrape, another user's run) must not publish.
         const result = await registry.exclusive(() => {
@@ -375,10 +400,11 @@ app.post('/api/ml/batch', async (req, res) => {
             marks.push([progress.stage, Date.now()]);
             send({ type: 'progress', index, stage: progress.stage, stageIndex: progress.index, stages: progress.total });
             if (!warming && progress.stage === 'Ubicación') { warming = true; prewarmListing(chrome.portFor(user)); }
-          }, userProfile, chrome.portFor(user), { resume });
+          }, userProfile, chrome.portFor(user), { resume, learnedLocation, learnedFixes });
         });
         if (result.haltedBeforePublish) return { haltedBeforePublish: true };
         if (!result.published) return { ok: false, message: result.message, choice: result.choice, resume: result.resume };
+        await rememberLocation(user, property, result);
         try {
           await registry.markPublished(user, property.id, property.title, property.sourceUrl, result.url);
         } catch (err) {
@@ -444,7 +470,7 @@ app.post('/api/ml/batch', async (req, res) => {
         if (outcome.ok) {
           summary.published++;
           send({ type: 'item-done', index, id, status: 'published', url: outcome.url });
-          await resolveErrors(user, id).catch(console.error);
+          await resolveErrors(user, id, { resolution: 'publicada en lote', mlUrl: outcome.url }).catch(console.error);
           break;
         }
         // A stall usually clears on its own (the 49872 photos hung for 3 min and went through on the next try),
@@ -456,22 +482,12 @@ app.post('/api/ml/batch', async (req, res) => {
           await new Promise(r => setTimeout(r, AUTO_RETRY_PAUSE_MS));
           continue;
         }
-        send({ type: 'item-done', index, id, status: 'failed', message: outcome.message, choice: outcome.choice });
-        await recordError(user, batchId, id, outcome.resume?.stage ?? null, outcome.message).catch(console.error);
-        // If the browser left while this item was failing, nobody can answer: stop instead of waiting for the 30-minute timeout.
-        if (cancelled) { summary.failed++; stopped = true; break; }
-        send({ type: 'awaiting-decision', batchId, index, id, message: outcome.message, choice: outcome.choice });
-        const decision = await waitForDecision(batchId, user, outcome.choice);
-        if (decision === 'retry') {
-          resume = outcome.resume ? { ...outcome.resume } : null;
-          const chosen = chosenAnswers.get(batchId);
-          chosenAnswers.delete(batchId);
-          if (chosen && resume) resume.chosenAddress = chosen;
-          send({ type: 'retrying', index, id });
-          continue;
-        }
+        // `resume` lets the page continue this same form from the failed step once the batch is over.
+        send({ type: 'item-done', index, id, status: 'failed', message: outcome.message, choice: outcome.choice, resume: outcome.resume });
+        await recordError(user, batchId, id, outcome.resume?.stage ?? null, outcome.message,
+          { ...outcome.resume, choice: outcome.choice, title: titles.get(id) }).catch(console.error);
+        // A failed property never holds the batch: it stays in the error report and the next one starts.
         summary.failed++;
-        if (decision === 'stop') stopped = true;
         break;
       }
       if (stopped) break;

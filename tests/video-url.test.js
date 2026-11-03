@@ -11,8 +11,21 @@ describe('Profile video link', () => {
 
   test('accepts YouTube and Matterport https links', () => {
     assert.equal(normalizeVideoUrl('https://www.youtube.com/watch?v=abc123'), 'https://www.youtube.com/watch?v=abc123');
-    assert.equal(normalizeVideoUrl(' https://youtu.be/abc123 '), 'https://youtu.be/abc123');
     assert.equal(normalizeVideoUrl('https://my.matterport.com/show/?m=XyZ'), 'https://my.matterport.com/show/?m=XyZ');
+  });
+
+  test('turns Shorts, youtu.be and other YouTube forms into the watch?v= link Mercado Libre attaches', () => {
+    const watch = 'https://www.youtube.com/watch?v=3MSz4TWTH7Y';
+    assert.equal(normalizeVideoUrl('https://www.youtube.com/shorts/3MSz4TWTH7Y'), watch);
+    assert.equal(normalizeVideoUrl('https://youtube.com/shorts/3MSz4TWTH7Y?feature=share'), watch);
+    assert.equal(normalizeVideoUrl(' https://youtu.be/3MSz4TWTH7Y?si=abc '), watch);
+    assert.equal(normalizeVideoUrl('https://m.youtube.com/watch?v=3MSz4TWTH7Y&t=30s'), watch);
+    assert.equal(normalizeVideoUrl('https://www.youtube.com/live/3MSz4TWTH7Y'), watch);
+    assert.equal(normalizeVideoUrl('https://www.youtube.com/embed/3MSz4TWTH7Y'), watch);
+  });
+
+  test('keeps a YouTube link without a video id as it is', () => {
+    assert.equal(normalizeVideoUrl('https://www.youtube.com/@plusval'), 'https://www.youtube.com/@plusval');
   });
 
   test('rejects other sites, plain http and text that is not a link', () => {

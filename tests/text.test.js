@@ -20,6 +20,12 @@ describe('Plain-text descriptions', () => {
     assert.equal(toPlainText('¿Te interesa esta propiedad?'), '¿Te interesa esta propiedad?');
   });
 
+  test('joins accents stored as a separate mark, which Mercado Libre rejects as emoji', () => {
+    const text = toPlainText('Cancha de Pa\u0301del tenis, ban\u0303o');
+    assert.equal(text, 'Cancha de Pádel tenis, baño');
+    assert.equal(/\p{M}/u.test(text), false);
+  });
+
   test('collapses extra blank lines and spaces', () => {
     assert.equal(toPlainText('Uno\n\n\n\nDos   tres'), 'Uno\n\nDos tres');
   });

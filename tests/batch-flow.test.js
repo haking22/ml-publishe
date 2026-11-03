@@ -32,7 +32,7 @@ before(async () => {
     scrapeProperty: async url => {
       const id = url.split('/').pop();
       state.log.push(`scrape ${id}`);
-      return { id, title: `Propiedad ${id}`, sourceUrl: url, images: state.images };
+      return { id, title: `Propiedad ${id}`, sourceUrl: url, images: state.images, location: { sector: `Sector ${id}`, city: 'Santo Domingo Este' } };
     },
     extractPropertyId: line => line.match(/(\d+)\s*$/)[1],
     listPropertyIds: async () => []
@@ -49,7 +49,13 @@ before(async () => {
   });
   stub('backend/publish-errors', {
     recordError: async (...args) => { state.recorded.push(args); },
-    resolveErrors: async () => {}
+    resolveErrors: async (...args) => { state.resolved.push(args); },
+    listPendingErrors: async () => []
+  });
+  stub('backend/location-memory', {
+    findLearnedLocation: async location => state.learned[location.sector] || null,
+    learnLocation: async (...args) => { state.learnedNow.push(args); return true; },
+    countUse: async location => { state.uses.push(location.sector); }
   });
   stub('backend/auth', { currentUser: req => (req.headers['x-test-user'] === 'nobody' ? null : req.headers['x-test-user'] || '1'), getUserProfile: async () => ({}) });
   // User 1 has accepted the legal documents; user 2 has not.
@@ -67,6 +73,10 @@ after(() => new Promise(resolve => server.close(resolve)));
 
 beforeEach(() => {
   state.recorded = [];
+  state.resolved = [];
+  state.learned = {};
+  state.learnedNow = [];
+  state.uses = [];
   state.alreadyPublished = new Set();
   state.publish = async () => ({ published: true, url: 'https://ml.example/1' });
   state.downloads = [];
@@ -105,9 +115,7 @@ describe('Batch flow', () => {
   test('a failure records the stage it stopped at', async () => {
     state.publish = async () => ({ published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f1' } });
     const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/111', count: 1 });
-    const events = await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
-    });
+    const events = await readBatch(res);
     assert.equal(state.recorded.length, 1);
     assert.equal(state.recorded[0][3], 'Ubicación');
     const done = events.find(e => e.type === 'batch-done');
@@ -118,9 +126,7 @@ describe('Batch flow', () => {
   test('a failure with no stage records null instead of breaking', async () => {
     state.publish = async () => ({ published: false, message: 'Algo falló' });
     const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/112', count: 1 });
-    await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
-    });
+    await readBatch(res);
     assert.equal(state.recorded[0][3], null);
   });
 
@@ -137,17 +143,23 @@ describe('Batch flow', () => {
     assert.equal(state.recorded.length, 0);
   });
 
-  test('retry runs the same item again and publishes it', async () => {
-    let calls = 0;
-    state.publish = async () => (++calls === 1
-      ? { published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f2' } }
-      : { published: true, url: 'https://ml.example/2' });
-    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/114', count: 1 });
-    const events = await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry' });
-    });
-    assert.equal(calls, 2);
-    assert.equal(events.find(e => e.type === 'batch-done').published, 1);
+  test('a failure does not stop the batch: it is recorded and the next property publishes', async () => {
+    const tried = [];
+    state.publish = async property => {
+      tried.push(property.id);
+      return tried.length === 1
+        ? { published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f2' } }
+        : { published: true, url: 'https://ml.example/2' };
+    };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/114\nhttps://plusval.com.do/propiedad/115', count: 2 });
+    const events = await readBatch(res);
+    assert.deepEqual(tried, ['114', '115']);
+    assert.equal(events.some(e => e.type === 'awaiting-decision'), false);
+    assert.equal(state.recorded.length, 1);
+    const done = events.find(e => e.type === 'batch-done');
+    assert.equal(done.failed, 1);
+    assert.equal(done.published, 1);
+    assert.equal(done.cancelled, false);
   });
 
   // publishProperty throws (with where it stopped) when Chrome or Mercado Libre stalled on a step.
@@ -171,13 +183,11 @@ describe('Batch flow', () => {
     assert.equal(state.recorded.length, 0, 'a failure that cleared on the retry leaves no error behind');
   });
 
-  test('a second stall is not retried again: it is recorded and the user decides', async () => {
+  test('a second stall is not retried again: it is recorded and the batch moves on', async () => {
     let calls = 0;
     state.publish = async () => { calls++; throw stall('Título y descripción'); };
     const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/131', count: 1 });
-    const events = await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
-    });
+    const events = await readBatch(res);
     assert.equal(calls, 2);
     assert.equal(state.recorded.length, 1);
     assert.equal(state.recorded[0][3], 'Título y descripción');
@@ -188,9 +198,7 @@ describe('Batch flow', () => {
     let calls = 0;
     state.publish = async () => { calls++; throw stall('Publicando', 'f11'); };
     const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/132', count: 1 });
-    await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
-    });
+    await readBatch(res);
     assert.equal(calls, 1);
     assert.equal(state.recorded[0][3], 'Publicando');
   });
@@ -199,9 +207,7 @@ describe('Batch flow', () => {
     let calls = 0;
     state.publish = async () => { calls++; throw new Error('Agrega tu celular en tu perfil antes de publicar.'); };
     const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/133', count: 1 });
-    await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'continue' });
-    });
+    await readBatch(res);
     assert.equal(calls, 1);
   });
 
@@ -271,56 +277,120 @@ describe('Batch flow', () => {
     assert.equal(line.totalMs, line.stages.reduce((sum, s) => sum + s.ms, 0));
   });
 
-  const failWithOptions = () => ({
-    published: false, stopped: true, message: 'ninguna coincide',
-    resume: { stage: 'Ubicación', form: 'f3' },
-    choice: { field: 'dirección', wanted: 'Av. España, Santo Domingo Este', options: ['Av. España, Punta Cana, República Dominicana', 'Av. España, Santo Domingo Este, República Dominicana'] }
+  test('a failed item tells the page where it stopped, so it can be continued after the batch', async () => {
+    state.publish = async () => ({ published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f20' } });
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/160', count: 1 });
+    const events = await readBatch(res);
+    const failed = events.find(e => e.type === 'item-done' && e.status === 'failed');
+    assert.deepEqual(failed.resume, { stage: 'Ubicación', task: 'location_task', form: 'f20' });
   });
 
-  test('retry with a suggestion the user picked hands exactly that suggestion to the publisher', async () => {
+  test('continuing a failed property after the batch resumes its form from the failed step', async () => {
     const seen = [];
-    state.publish = async (...args) => {
-      seen.push(args[4]?.resume || null);
-      return seen.length === 1 ? failWithOptions() : { published: true, url: 'https://ml.example/3' };
-    };
-    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/117', count: 1 });
-    const events = await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') {
-        const ok = await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry', answer: 'av. espana, santo domingo este, republica dominicana' });
-        assert.equal(ok.status, 200);
-      }
+    state.publish = async (...args) => { seen.push(args[4]?.resume || null); return { published: true, url: 'https://ml.example/21' }; };
+    const res = await post('/api/ml/publish', {
+      url: 'https://plusval.com.do/propiedad/161',
+      resume: { stage: 'Ubicación', task: 'location_task', form: 'f21', chosenAddress: 'Av. España, Santo Domingo Este, República Dominicana' }
     });
-    assert.equal(seen.length, 2);
-    assert.equal(seen[1].chosenAddress, 'Av. España, Santo Domingo Este, República Dominicana');
-    assert.equal(seen[1].stage, 'Ubicación');
-    assert.equal(events.find(e => e.type === 'batch-done').published, 1);
+    const events = await readBatch(res);
+    assert.deepEqual(seen[0], { stage: 'Ubicación', task: 'location_task', form: 'f21', chosenAddress: 'Av. España, Santo Domingo Este, República Dominicana' });
+    assert.equal(events.find(e => e.type === 'result').published, true);
   });
 
-  test('retry with the wanted text (already typed in Chrome) does not choose an address', async () => {
+  test('a single publication without resume starts a new form', async () => {
     const seen = [];
-    state.publish = async (...args) => {
-      seen.push(args[4]?.resume || null);
-      return seen.length === 1 ? failWithOptions() : { published: true, url: 'https://ml.example/4' };
-    };
-    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/118', count: 1 });
-    await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry', answer: 'Av. España, Santo Domingo Este' });
-    });
-    assert.equal(seen.length, 2);
-    assert.equal(seen[1].chosenAddress, undefined);
+    state.publish = async (...args) => { seen.push(args[4]?.resume ?? null); return { published: true, url: 'https://ml.example/22' }; };
+    await readBatch(await post('/api/ml/publish', { url: 'https://plusval.com.do/propiedad/162' }));
+    assert.equal(seen[0], null);
   });
 
-  test('retry with an answer that is not an option is refused and the batch keeps waiting', async () => {
-    state.publish = async () => failWithOptions();
-    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/119', count: 1 });
-    let refused;
-    await readBatch(res, async evt => {
-      if (evt.type === 'awaiting-decision') {
-        refused = await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'retry', answer: 'otra cosa' });
-        await post('/api/ml/batch/decision', { batchId: evt.batchId, action: 'stop' });
-      }
+  test('a stalled single publication still says where it stopped', async () => {
+    state.publish = async () => { throw stall('Fotos', 'f23'); };
+    const events = await readBatch(await post('/api/ml/publish', { url: 'https://plusval.com.do/propiedad/163', resume: { stage: 'Fotos', form: 'f23' } }));
+    const error = events.find(e => e.type === 'error');
+    assert.equal(error.resume.stage, 'Fotos');
+    assert.equal(error.resume.form, 'f23');
+  });
+
+  test('a batch failure is kept with where its form stopped and the property title', async () => {
+    state.publish = async () => ({ published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', task: 'location_task', form: 'f30' } });
+    await readBatch(await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/170', count: 1 }));
+    const where = state.recorded[0][5];
+    assert.equal(where.form, 'f30');
+    assert.equal(where.task, 'location_task');
+    assert.equal(where.title, 'Propiedad 170');
+  });
+
+  test('a property published in a batch closes its pending errors as published in a batch', async () => {
+    await readBatch(await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/171', count: 1 }));
+    assert.equal(state.resolved[0][1], '171');
+    assert.equal(state.resolved[0][2].resolution, 'publicada en lote');
+  });
+
+  test('a fix that publishes keeps how it was solved: continued from the step, the address picked and the note', async () => {
+    state.publish = async () => ({ published: true, url: 'https://ml.example/31' });
+    await readBatch(await post('/api/ml/publish', {
+      url: 'https://plusval.com.do/propiedad/172', fix: true, note: 'corregí el sector en Chrome',
+      resume: { stage: 'Ubicación', form: 'f31', chosenAddress: 'Av. España, Santo Domingo Este' }
+    }));
+    assert.equal(state.recorded.length, 0);
+    assert.deepEqual(state.resolved[0][2], {
+      resolution: 'continuada', fromStage: 'Ubicación', chosenAddress: 'Av. España, Santo Domingo Este',
+      note: 'corregí el sector en Chrome', mlUrl: 'https://ml.example/31'
     });
-    assert.equal(refused.status, 400);
+  });
+
+  test('a fix that fails again stays pending with its new place', async () => {
+    state.publish = async () => ({ published: false, stopped: true, message: 'Sigue faltando', resume: { stage: 'Fotos', form: 'f32' } });
+    await readBatch(await post('/api/ml/publish', { url: 'https://plusval.com.do/propiedad/173', fix: true, resume: { stage: 'Ubicación', form: 'f32' } }));
+    assert.equal(state.resolved.length, 0);
+    assert.equal(state.recorded[0][3], 'Fotos');
+    assert.equal(state.recorded[0][5].form, 'f32');
+  });
+
+  test('a failed single publication that is not a fix is not kept as pending', async () => {
+    state.publish = async () => ({ published: false, stopped: true, message: 'Falta un dato', resume: { stage: 'Ubicación', form: 'f33' } });
+    await readBatch(await post('/api/ml/publish', { url: 'https://plusval.com.do/propiedad/174' }));
+    assert.equal(state.recorded.length, 0);
+  });
+
+  test('a failure solved outside the app can be closed, but only as published by hand or discarded', async () => {
+    const ok = await post('/api/ml/errors/close', { propertyId: '175', resolution: 'publicada a mano', note: 'la subí yo' });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(state.resolved[0].slice(1), ['175', { resolution: 'publicada a mano', note: 'la subí yo' }]);
+    const bad = await post('/api/ml/errors/close', { propertyId: '175', resolution: 'continuada' });
+    assert.equal(bad.status, 400);
+  });
+
+  test('a location the user fixed in Chrome is learned when the publication goes through', async () => {
+    const seen = [];
+    const set = { address: 'Residencial Lucerna, Santo Domingo Este', state: 'Santo Domingo', city: 'Santo Domingo Este', neighborhood: 'Lucerna' };
+    state.publish = async (...args) => { seen.push(args[4]); return { published: true, url: 'https://ml.example/40', location: set, locationFixed: true }; };
+    await readBatch(await post('/api/ml/publish', { url: 'https://plusval.com.do/propiedad/180', fix: true, resume: { stage: 'Ubicación', form: 'f40' } }));
+    assert.equal(seen[0].userFix, true);
+    assert.equal(state.learnedNow.length, 1);
+    const [location, found, user, propertyId] = state.learnedNow[0];
+    assert.deepEqual(location, { sector: 'Sector 180', city: 'Santo Domingo Este' });
+    assert.deepEqual(found, set);
+    assert.equal(user, '1');
+    assert.equal(propertyId, '180');
+  });
+
+  test('a batch hands the publisher what was learned for the sector and counts the use when it worked', async () => {
+    state.learned['Sector 181'] = { address: 'Residencial Lucerna, Santo Domingo Este' };
+    const seen = [];
+    state.publish = async (...args) => { seen.push(args[4]); return { published: true, url: 'https://ml.example/41', usedLearned: true }; };
+    await readBatch(await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/181', count: 1 }));
+    assert.deepEqual(seen[0].learnedLocation, { address: 'Residencial Lucerna, Santo Domingo Este' });
+    assert.equal(seen[0].userFix, undefined);
+    assert.deepEqual(state.uses, ['Sector 181']);
+    assert.equal(state.learnedNow.length, 0);
+  });
+
+  test('a fix that fails again teaches nothing', async () => {
+    state.publish = async () => ({ published: false, stopped: true, message: 'Sigue faltando', resume: { stage: 'Ubicación', form: 'f42' }, locationFixed: true });
+    await readBatch(await post('/api/ml/publish', { url: 'https://plusval.com.do/propiedad/182', fix: true, resume: { stage: 'Ubicación', form: 'f42', chosenAddress: 'Lucerna' } }));
+    assert.equal(state.learnedNow.length, 0);
   });
 
   test('Detener while the publication waits for the queue never publishes it', async () => {

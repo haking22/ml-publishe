@@ -64,6 +64,7 @@
     </form>
     <div id="crmPreview"></div>
     <div id="syncResult"></div>
+    <div id="pendingErrors"></div>
     <div id="batchResult"></div>
   </section>
 
@@ -566,7 +567,9 @@ $('#inventorySearch').addEventListener('input', e => {
   inventorySearchTimer = setTimeout(() => { inventoryQuery = e.target.value; inventoryPage = 1; loadInventory(); }, 200);
 });
 
-const countLabel = n => `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}`;
+// The server publishes up to this many per request; a longer list goes as consecutive tandas.
+const BATCH_SIZE = 50;
+const countLabel = n => `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}${n > BATCH_SIZE ? ` (en tandas de ${BATCH_SIZE})` : ''}`;
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
@@ -585,11 +588,12 @@ $('#batchCrmMissing').addEventListener('click', async () => {
   }
   found.textContent = `Faltan ${data.ids.length} ${data.ids.length === 1 ? 'propiedad' : 'propiedades'} del CRM en Mercado Libre. Elige cuántas publicar:`;
   const ids = data.ids;
-  const qty = el('input', { type: 'number', min: 1, max: ids.length, value: 1, inputMode: 'numeric', ariaLabel: 'Cantidad a publicar' });
+  // All of them by default: they go in tandas of BATCH_SIZE, one after another, until the list is done.
+  const qty = el('input', { type: 'number', min: 1, max: ids.length, value: ids.length, inputMode: 'numeric', ariaLabel: 'Cantidad a publicar' });
   const publishBtn = el('button', { type: 'button', className: 'primary' });
   const updateLabel = () => {
     const n = Math.max(1, Math.min(ids.length, Number(qty.value) || 1));
-    publishBtn.textContent = `Publicar ${n} ${n === 1 ? 'propiedad' : 'propiedades'}`;
+    publishBtn.textContent = countLabel(n);
     return n;
   };
   qty.addEventListener('input', updateLabel);
@@ -737,13 +741,103 @@ function renderSyncResult(out, r) {
   out.replaceChildren(...parts.filter(Boolean));
 }
 
+// Failures still to fix, kept by the server so they survive a reload. Each one continues its own form in Chrome
+// from the step that failed, and the server keeps how it was solved.
+function pendingItem(p) {
+  const status = el('span', { className: 'state' });
+  const isLocation = p.stage === 'Ubicación';
+  const canContinue = p.resume?.stage && p.resume?.form;
+  // Ubicación: write the address here (or pick one of Mercado Libre's suggestions), or fix it in Chrome and leave this empty.
+  // Either way the app learns it for the next property of the same sector.
+  const listId = `ml-addresses-${p.propertyId}`;
+  const address = el('input', { type: 'text', 'aria-label': 'Dirección en Mercado Libre', maxLength: 300,
+    placeholder: canContinue ? 'Dirección en Mercado Libre, o déjalo vacío si la corregiste en Chrome' : 'Dirección como la muestra Mercado Libre' });
+  address.setAttribute('list', listId);
+  const suggestions = el('datalist', { id: listId }, ...(p.choice?.options || []).map(o => el('option', { value: o })));
+  const locationFields = isLocation ? el('div', { className: 'pending-location' },
+    el('div', { className: 'note', textContent: p.choice?.wanted ? `Plusval dice: ${p.choice.wanted}` : '' }), address, suggestions) : null;
+  const note = el('input', { type: 'text', placeholder: '¿Qué corregiste? (opcional)', 'aria-label': 'Qué corregiste', maxLength: 1000 });
+  const fixLabel = () => (isLocation && canContinue && !address.value.trim() ? 'Ya la corregí en Chrome, continuar'
+    : isLocation && address.value.trim() ? 'Usar esta dirección y continuar'
+    : canContinue ? `Continuar desde ${p.resume.stage.toLowerCase()}` : 'Volver a intentar');
+  const fix = el('button', { type: 'button', className: 'primary', textContent: fixLabel() });
+  address.addEventListener('input', () => { fix.textContent = fixLabel(); });
+  const byHand = el('button', { type: 'button', textContent: 'Ya la publiqué a mano' });
+  const drop = el('button', { type: 'button', textContent: 'Descartar' });
+  const buttons = [fix, byHand, drop];
+  const busy = on => buttons.forEach(b => { b.disabled = on; });
+
+  fix.onclick = async () => {
+    if (batchActive) { showToast('Espera a que termine la publicación en curso.'); return; }
+    busy(true);
+    status.className = 'state';
+    status.textContent = 'Continuando…';
+    const typed = isLocation ? address.value.trim() : '';
+    // A typed address with no form left to continue starts a new one and uses it at Ubicación.
+    const resume = typed ? { ...(p.resume || {}), stage: 'Ubicación', chosenAddress: typed } : p.resume;
+    let published = false, failure = null, learned = [];
+    try {
+      await streamFrom('/api/ml/publish', { url: `https://plusval.com.do/propiedad/${p.propertyId}`, resume, fix: true, note: note.value }, async evt => {
+        if (evt.type === 'progress') status.textContent = `${evt.stage}…`;
+        else if (evt.type === 'result' && evt.published) { published = true; learned = evt.learnedFixes || []; }
+        else if (evt.type === 'result') failure = evt.message;
+        else if (evt.type === 'error') failure = evt.error;
+      });
+    } catch (err) {
+      failure = err.message;
+    }
+    if (published && learned.length) showToast(`Publicada. Aprendí: ${learned.map(f => `${f.label} → ${f.value}`).join(', ')}. Lo aplicaré solo en las próximas.`);
+    else if (published) showToast(`Publicada: ${p.title || p.propertyId}`);
+    else showToast(`Sigue con error: ${failure || 'no se publicó'}`);
+    renderPending();
+  };
+  const close = resolution => async () => {
+    busy(true);
+    try {
+      await api('/api/ml/errors/close', { propertyId: p.propertyId, resolution, note: note.value });
+      renderPending();
+    } catch (err) {
+      showToast(err.message);
+      busy(false);
+    }
+  };
+  byHand.onclick = close('publicada a mano');
+  drop.onclick = close('descartada');
+
+  const where = [p.stage && `Falló en ${p.stage.toLowerCase()}`, p.attempts > 1 && `${p.attempts} intentos`].filter(Boolean).join(' · ');
+  return el('li', { className: 'pending-item' },
+    el('strong', { textContent: p.title || `Propiedad ${p.propertyId}` }),
+    el('div', { textContent: p.message }),
+    where ? el('div', { className: 'note', textContent: where }) : null,
+    locationFields, note,
+    el('div', { className: 'pending-actions' }, ...buttons, status));
+}
+
+async function renderPending() {
+  const box = $('#pendingErrors');
+  try {
+    const { pending } = await api('/api/ml/errors/pending');
+    box.replaceChildren(...(pending.length ? [el('div', { className: 'error-summary' },
+      el('h3', { textContent: `${pending.length} ${pending.length === 1 ? 'falla pendiente' : 'fallas pendientes'}` }),
+      el('p', { className: 'note', textContent: 'Corrige cada una en su pestaña de Chrome y pulsa Continuar: sigue desde la etapa que falló y aprende lo que elegiste para aplicarlo solo en las próximas del mismo tipo.' }),
+      el('ul', {}, ...pending.map(pendingItem)))] : []));
+  } catch (err) {
+    box.replaceChildren(message('err', `No se pudieron cargar las fallas pendientes: ${err.message}`));
+  }
+}
+
 $('#batchForm').addEventListener('submit', async e => {
   e.preventDefault();
   // A second batch would share the Detener button and could publish the same listing twice.
   if (batchActive) { showToast('Ya hay una publicación en curso. Espera a que termine o deténla.'); return; }
   const out = $('#batchResult');
   const btn = $('#batchBtn');
-  const count = Math.max(1, Math.min(50, Number($('#batchCount').value) || 1));
+  // A list of links longer than a tanda is split; a search link stays one request of up to BATCH_SIZE.
+  const lines = $('#batchSource').value.split(/\s+/).filter(Boolean);
+  const tandas = [];
+  if (lines.length > 1) for (let i = 0; i < lines.length; i += BATCH_SIZE) tandas.push(lines.slice(i, i + BATCH_SIZE));
+  else tandas.push(lines);
+  const count = Math.max(1, Math.min(BATCH_SIZE, Number($('#batchCount').value) || 1));
   if (!session.loggedIn) await renderChrome();
   if (!session.loggedIn) {
     out.replaceChildren(message('warn', 'Abre Chrome e inicia sesión en Mercado Libre con el botón de arriba a la derecha.'));
@@ -770,15 +864,29 @@ $('#batchForm').addEventListener('submit', async e => {
       : Promise.resolve();
     asked.finally(() => controller.abort());
   };
+  // Lets the listing in progress finish, then ends the run: no next listing, no next tanda.
+  const stopAfter = el('button', { type: 'button', className: 'stop-btn', textContent: 'Parar al terminar esta' });
+  let stopRequested = false;
+  const askStop = () => {
+    if (activeBatchId) fetch('/api/ml/batch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ batchId: activeBatchId }) }).catch(() => {});
+  };
+  stopAfter.onclick = () => {
+    stopAfter.disabled = true;
+    stopAfter.textContent = 'Parará al terminar la actual…';
+    stopRequested = true;
+    askStop();
+  };
   out.replaceChildren(bar,
     el('p', { className: 'note', textContent: 'Se publican una por una. No cierres Chrome ni esta página.' }),
-    el('div', { className: 'batch-controls' }, stop), notes, list);
+    el('div', { className: 'batch-controls' }, stopAfter, stop), notes, list);
   btn.disabled = true;
   batchActive = true;
 
-  let total = 0, finished = 0, stepFrac = 0;
+  let total = lines.length > 1 ? lines.length : 0, finished = 0, stepFrac = 0;
   const rows = [];
-  const errors = [];
+  // Totals over every tanda; a tanda that stops on its own (Detener, Chrome down) ends the whole run.
+  const done = { published: 0, failed: 0, cancelled: false, message: '' };
+  let base = 0;
   const draw = () => {
     const v = total ? ((finished + stepFrac) / total) * 100 : 0;
     fill.style.width = `${v}%`;
@@ -787,146 +895,79 @@ $('#batchForm').addEventListener('submit', async e => {
   };
   const setState = (i, text, kind = '') => { rows[i].state.textContent = text; rows[i].state.className = `state ${kind}`; };
 
-  const showAlert = (message, choice) => new Promise(resolve => {
-    const previous = document.activeElement;
-    const overlay = el('div', { className: 'overlay' });
-    const input = choice?.options?.length ? el('input', {
-      type: 'text',
-      placeholder: 'Toca una dirección de la lista',
-      'aria-label': 'Dirección elegida',
-      className: 'overlay-input'
-    }) : null;
-    const title = el('h2', { id: 'alertTitle', textContent: 'No se pudo publicar esta propiedad' });
-    const retry = el('button', { type: 'button', className: 'primary overlay-btn', textContent: 'Continuar con esta propiedad', disabled: !!choice?.options?.length, onclick: () => close({ action: 'retry', answer: input?.value || '' }) });
-    const ok = el('button', { type: 'button', className: 'overlay-btn', textContent: 'Seguir con la siguiente', onclick: () => close({ action: 'continue' }) });
-    const halt = el('button', { type: 'button', className: 'overlay-btn', textContent: 'Detener lote', onclick: () => close({ action: 'stop' }) });
-    if (input) {
-      const norm = text => text.normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
-      // Valid: one of Mercado Libre's suggestions, or the wanted text when it was already typed in Chrome.
-      const accepted = [choice.wanted, ...choice.options].map(norm);
-      input.addEventListener('input', () => {
-        retry.disabled = !accepted.includes(norm(input.value));
-      });
-      input.addEventListener('keydown', e => {
-        if (e.key === 'Enter' && !retry.disabled) { e.preventDefault(); retry.click(); }
-      });
-    }
-    const modal = el('div', { className: 'overlay-card' },
-      title,
-      el('p', { className: 'overlay-text', textContent: message }),
-      ...(choice?.options?.length ? [
-        el('p', { className: 'overlay-text', textContent: `${choice.field}: ${choice.wanted}` }),
-        el('p', { className: 'overlay-text', textContent: 'Toca la dirección correcta de Mercado Libre:' }),
-        el('ul', { className: 'overlay-list' }, ...choice.options.map(o => {
-          const pick = () => { input.value = o; input.dispatchEvent(new Event('input')); input.focus(); };
-          return el('li', {
-            textContent: o, tabIndex: 0, role: 'button', className: 'overlay-option',
-            onclick: pick,
-            onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } }
-          });
-        })),
-        input
-      ] : []),
-      el('div', { className: 'overlay-actions' }, retry, ok, halt)
-    );
-    modal.setAttribute('role', 'alertdialog');
-    modal.setAttribute('aria-modal', 'true');
-    modal.setAttribute('aria-labelledby', 'alertTitle');
-    overlay.append(modal);
-
-    // The page behind the alert stops taking focus and clicks until the user answers.
-    const onKey = e => { if (e.key === 'Escape') close({ action: 'stop' }); };
-    const close = decision => {
-      document.removeEventListener('keydown', onKey);
-      overlay.remove();
-      $('main').inert = false;
-      previous?.focus?.();
-      resolve(decision);
-    };
-    $('main').inert = true;
-    document.addEventListener('keydown', onKey);
-    document.body.append(overlay);
-    (input || retry).focus();
-  });
-
-  // The server waits for this answer before it starts the next listing.
-  const onDecision = async evt => {
-    const name = rows[evt.index].name.textContent;
-    label.textContent = `Esperando tu decisión: ${name}`;
-    let text = `${name}: ${evt.message}`;
-    while (true) {
-      const decision = await showAlert(text, evt.choice);
-      const res = await fetch('/api/ml/batch/decision', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ batchId: evt.batchId, action: decision.action, answer: decision.answer })
-      });
-      if (res.ok) {
-        label.textContent = decision.action === 'retry' ? 'Reintentando esta propiedad…' : decision.action === 'continue' ? 'Siguiendo con la siguiente propiedad…' : 'Deteniendo el lote…';
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      text = `${name}: ${data.error || 'No se pudo enviar tu decisión'}`;
-    }
-  };
-
   try {
-    await streamFrom('/api/ml/batch', { source: $('#batchSource').value, count }, async evt => {
-      if (evt.type === 'plan') {
-        activeBatchId = evt.batchId;
-        total = evt.ids.length;
-        evt.ids.forEach((id, i) => {
-          const name = el('span', { textContent: `Propiedad ${id}` });
-          const state = el('span', { className: 'state', textContent: 'En espera' });
-          const li = el('li', {}, name, state);
-          rows[i] = { li, name, state, id };
-          list.append(li);
-        });
-        const extra = [];
-        if (evt.skipped.length) extra.push(`Se saltaron ${evt.skipped.length} ya publicadas: ${evt.skipped.join(', ')}.`);
-        if (evt.invalid.length) extra.push(`${evt.invalid.length} líneas no son links de Plusval y se ignoraron.`);
-        if (total < evt.requested) extra.push(`Pediste ${evt.requested}; solo hay ${total} disponibles.`);
-        if (extra.length) notes.replaceChildren(message('warn', extra.join('\n')));
-        label.textContent = `Publicando ${total} ${total === 1 ? 'propiedad' : 'propiedades'}`;
-      } else if (evt.type === 'item-start') {
-        stepFrac = 0;
-        setState(evt.index, 'Leyendo ficha…');
-      } else if (evt.type === 'item-info') {
-        rows[evt.index].name.textContent = evt.title;
-      } else if (evt.type === 'progress') {
-        stepFrac = Math.min(0.95, (evt.stageIndex + 1) / evt.stages);
-        setState(evt.index, `${evt.stage}…`);
-        draw();
-      } else if (evt.type === 'item-done') {
-        finished++;
-        stepFrac = 0;
-        const row = rows[evt.index];
-        if (evt.status === 'published') {
-          row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
-          row.state.className = 'state ok';
-        } else if (evt.status === 'skipped') {
-          row.state.textContent = evt.message || 'Omitida';
-          row.state.className = 'state';
-        } else {
-          setState(evt.index, 'Error', 'err');
-          errors.push({ name: rows[evt.index].name.textContent, message: evt.message });
+    for (const [t, tanda] of tandas.entries()) {
+      if (done.cancelled || stopRequested) { done.cancelled = true; break; }
+      base = rows.length;
+      // A tanda whose links are all published already is not an error: move on to the next one.
+      const outcome = await streamFrom('/api/ml/batch', { source: tanda.join('\n'), count: tandas.length > 1 ? tanda.length : count }, async evt => {
+        if (evt.index !== undefined) evt = { ...evt, index: base + evt.index };
+        if (evt.type === 'plan') {
+          activeBatchId = evt.batchId;
+          // Pressed before this tanda had an id: tell the server now.
+          if (stopRequested) askStop();
+          total =tandas.length > 1 ? total - (tanda.length - evt.ids.length) : evt.ids.length;
+          evt.ids.forEach((id, i) => {
+            const name = el('span', { textContent: `Propiedad ${id}` });
+            const state = el('span', { className: 'state', textContent: 'En espera' });
+            const li = el('li', {}, name, state);
+            rows[base + i] = { li, name, state, id };
+            list.append(li);
+          });
+          const extra = [];
+          if (evt.skipped.length) extra.push(`Se saltaron ${evt.skipped.length} ya publicadas: ${evt.skipped.join(', ')}.`);
+          if (evt.invalid.length) extra.push(`${evt.invalid.length} líneas no son links de Plusval y se ignoraron.`);
+          if (tandas.length === 1 && total < evt.requested) extra.push(`Pediste ${evt.requested}; solo hay ${total} disponibles.`);
+          if (extra.length) notes.append(message('warn', extra.join('\n')));
+          label.textContent = tandas.length > 1
+            ? `Publicando ${total} propiedades · tanda ${t + 1} de ${tandas.length}`
+            : `Publicando ${total} ${total === 1 ? 'propiedad' : 'propiedades'}`;
+        } else if (evt.type === 'item-start') {
+          stepFrac = 0;
+          setState(evt.index, 'Leyendo ficha…');
+        } else if (evt.type === 'item-info') {
+          rows[evt.index].name.textContent = evt.title;
+        } else if (evt.type === 'progress') {
+          stepFrac = Math.min(0.95, (evt.stageIndex + 1) / evt.stages);
+          setState(evt.index, `${evt.stage}…`);
+          draw();
+        } else if (evt.type === 'item-done') {
+          finished++;
+          stepFrac = 0;
+          const row = rows[evt.index];
+          if (evt.status === 'published') {
+            row.state.replaceChildren(evt.url ? el('a', { href: evt.url, target: '_blank', rel: 'noopener', textContent: 'Publicada' }) : 'Publicada');
+            row.state.className = 'state ok';
+          } else if (evt.status === 'skipped') {
+            row.state.textContent = evt.message || 'Omitida';
+            row.state.className = 'state';
+          } else {
+            setState(evt.index, 'Error', 'err');
+          }
+          draw();
+        } else if (evt.type === 'retrying') {
+          setState(evt.index, 'Reintentando…');
+        } else if (evt.type === 'batch-done') {
+          done.published += evt.published;
+          done.failed += evt.failed;
+          // `message` says why the server stopped the batch on its own (for example, Chrome stopped responding).
+          if (evt.cancelled || evt.message || evt.stoppedByRecordError) {
+            done.cancelled = true;
+            done.message = evt.message || '';
+          }
         }
-        draw();
-      } else if (evt.type === 'awaiting-decision') {
-        onDecision(evt);
-      } else if (evt.type === 'retrying') {
-        const name = rows[evt.index].name.textContent;
-        const at = errors.findIndex(e => e.name === name);
-        if (at >= 0) errors.splice(at, 1);
-        setState(evt.index, 'Reintentando…');
-      } else if (evt.type === 'batch-done') {
-        bar.classList.add(evt.failed === 0 && !evt.message ? 'ok' : 'err');
-        // `message` says why the server stopped the batch on its own (for example, Chrome stopped responding).
-        label.textContent = `${evt.published} ${evt.published === 1 ? 'publicada' : 'publicadas'}, ${evt.failed} con error${evt.cancelled ? '. Tanda detenida' : ''}${evt.message ? `. ${evt.message}` : ''}`;
-        rows.forEach((r, i) => { if (r.state.textContent === 'En espera') setState(i, 'No se publicó'); });
+      }, controller.signal).then(() => null, err => err);
+      if (outcome?.name === 'AbortError') throw outcome;
+      // "Todas esas propiedades ya están publicadas" only ends this tanda; anything else stops the run.
+      if (outcome && !(tandas.length > 1 && /ya están publicadas/.test(outcome.message))) {
+        if (!rows.length) throw outcome;
+        notes.append(message('err', outcome.message));
+        done.cancelled = true;
       }
-    }, controller.signal);
+    }
+    bar.classList.add(done.failed === 0 && !done.message && !done.cancelled ? 'ok' : 'err');
+    label.textContent = `${done.published} ${done.published === 1 ? 'publicada' : 'publicadas'}, ${done.failed} con error${done.cancelled ? '. Detenida' : ''}${done.message ? `. ${done.message}` : ''}${done.failed ? '. Las de error quedan abajo para revisarlas.' : ''}`;
+    rows.forEach((r, i) => { if (r.state.textContent === 'En espera') setState(i, 'No se publicó'); });
   } catch (err) {
     if (err.name === 'AbortError') {
       const pending = rows.filter(r => r.state.textContent === 'En espera').map(r => r.id);
@@ -940,13 +981,10 @@ $('#batchForm').addEventListener('submit', async e => {
     }
   } finally {
     stop.remove();
+    stopAfter.remove();
     btn.disabled = false;
     batchActive = false;
-    if (errors.length) {
-      notes.append(el('div', { className: 'error-summary' },
-        el('h3', { textContent: `${errors.length} ${errors.length === 1 ? 'propiedad' : 'propiedades'} con error:` }),
-        el('ul', {}, ...errors.map(e => el('li', { textContent: `${e.name}: ${e.message}` })))));
-    }
+    renderPending();
   }
 });
 
@@ -1008,6 +1046,7 @@ $('#logout').onclick = async () => {
 requireAcceptance().then(() => {
   renderChrome();
   renderSessionInfo();
+  renderPending();
 });
 </script>
 </body>

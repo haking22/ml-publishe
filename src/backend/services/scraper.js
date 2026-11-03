@@ -8,6 +8,8 @@ const OPERATIONS = { 1: 'Venta', 2: 'Alquiler' };
 const CURRENCIES = { 'US$': 'USD', 'RD$': 'DOP' };
 // A Plusval page that stops answering must not hold the publishing queue forever.
 const PLUSVAL_TIMEOUT_MS = 30000;
+const PLUSVAL_ATTEMPTS = 3;
+const PLUSVAL_RETRY_PAUSE_MS = Number(process.env.PLUSVAL_RETRY_PAUSE_MS) || 5000;
 
 // Accepts both public (plusval.com.do/propiedad/slug-46295) and CRM (crmv3.plusval.com.do/propiedades/46295) links.
 function extractPropertyId(url) {
@@ -44,6 +46,9 @@ function toNumber(text) {
 // Descriptions go to Mercado Libre as plain text: no markup, no emoji, no decorative symbols.
 function toPlainText(text) {
   return String(text)
+    // Plusval sometimes stores accents as a separate mark (n + ~ instead of ñ): Mercado Libre rejects those as emoji.
+    .normalize('NFC')
+    .replace(/\p{M}/gu, '')
     .replace(/<[^>]*>/g, ' ')
     .replace(/[\p{Extended_Pictographic}\u200d\ufe0f\u20e3]/gu, '')
     .replace(/[\u2190-\u21ff\u2700-\u27bf\u2b00-\u2bff]/g, '')
@@ -77,12 +82,22 @@ async function scrapeProperty(url) {
   const publicUrl = `https://plusval.com.do/propiedad/${id}`;
 
   let res, html;
-  try {
-    res = await fetch(publicUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'follow', signal: AbortSignal.timeout(PLUSVAL_TIMEOUT_MS) });
-    if (res.ok) html = await res.text();
-  } catch (err) {
-    if (err.name === 'TimeoutError') throw new Error(`Plusval no respondió a tiempo con la propiedad ${id}. Vuelve a intentar.`);
-    throw err;
+  // Plusval sometimes stalls for a minute and then answers normally (27 Oct: nine properties in a row):
+  // try a few times, waiting a bit longer each time, before failing the property.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await fetch(publicUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'follow', signal: AbortSignal.timeout(PLUSVAL_TIMEOUT_MS) });
+      if (res.ok) html = await res.text();
+      break;
+    } catch (err) {
+      const stalled = err.name === 'TimeoutError' || err.name === 'TypeError';
+      if (stalled && attempt < PLUSVAL_ATTEMPTS) {
+        await new Promise(r => setTimeout(r, PLUSVAL_RETRY_PAUSE_MS * attempt));
+        continue;
+      }
+      if (err.name === 'TimeoutError') throw new Error(`Plusval no respondió a tiempo con la propiedad ${id} (${attempt} intentos). Vuelve a intentar.`);
+      throw err;
+    }
   }
   if (!res.ok) throw new Error(`No encontramos la propiedad ${id} en Plusval. Revisa el link.`);
   const $ = cheerio.load(html);

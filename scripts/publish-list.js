@@ -13,6 +13,8 @@ const registry = require('../src/backend/registry');
 const auth = require('../src/backend/auth');
 const db = require('../src/backend/db');
 const { recordError, resolveErrors } = require('../src/backend/publish-errors');
+const { findLearnedLocation, countUse } = require('../src/backend/location-memory');
+const { findLearnedFixes, countFixUses } = require('../src/backend/fix-memory');
 // Errors from this script land in the same table as the app's batches, under this label.
 const BATCH_LABEL = 'publicar-lista';
 
@@ -60,7 +62,10 @@ async function main() {
 
     try {
       const property = await withRetry(() => scrapeProperty(`https://plusval.com.do/propiedad/${id}`));
-      const result = await publishProperty(property, () => {}, profile, PORT);
+      // Same memories as the app: what the user fixed before for this sector and property type.
+      const learnedLocation = await findLearnedLocation(property.location).catch(() => null);
+      const learnedFixes = await findLearnedFixes(property.propertyType).catch(() => []);
+      const result = await publishProperty(property, () => {}, profile, PORT, { learnedLocation, learnedFixes });
       if (result.captcha) {
         console.log(id, 'CAPTCHA: Mercado Libre pidió verificación. Detenido; resuélvelo en Chrome y relanza.');
         break;
@@ -70,7 +75,9 @@ async function main() {
       } else if (!result.published) {
         fails++;
         console.log(id, 'no publicada:', result.message);
-        await recordError(USER_ID, BATCH_LABEL, id, result.resume?.stage ?? null, result.message || 'No publicada').catch(e => console.log('No se pudo registrar el error:', e.message));
+        // With where it stopped, so the app can continue that tab and learn the fix.
+        await recordError(USER_ID, BATCH_LABEL, id, result.resume?.stage ?? null, result.message || 'No publicada',
+          { ...result.resume, choice: result.choice, title: property.title }).catch(e => console.log('No se pudo registrar el error:', e.message));
         if (/sesión/i.test(result.message || '')) { console.log('Sesión de Mercado Libre expiró. Detenido.'); break; }
       } else {
         try {
@@ -80,7 +87,9 @@ async function main() {
           console.log(id, 'PUBLICADA en ML pero NO registrada. Detenido:', recErr.message, result.url);
           break;
         }
-        await resolveErrors(USER_ID, id).catch(() => {});
+        if (result.usedLearned) await countUse(property.location).catch(() => {});
+        if (result.usedFixes?.length) await countFixUses(property.propertyType, result.usedFixes).catch(() => {});
+        await resolveErrors(USER_ID, id, { resolution: 'publicada en lote', mlUrl: result.url }).catch(() => {});
         dropFromList(id);
         fails = 0;
         console.log(id, 'publicada', result.url);
@@ -88,7 +97,7 @@ async function main() {
     } catch (err) {
       fails++;
       console.log(id, 'error:', err.message.split('\n')[0]);
-      await recordError(USER_ID, BATCH_LABEL, id, err.resume?.stage ?? null, err.message.split('\n')[0]).catch(() => {});
+      await recordError(USER_ID, BATCH_LABEL, id, err.resume?.stage ?? null, err.message.split('\n')[0], { ...err.resume }).catch(() => {});
       if (/Primero abre Chrome|sesión/i.test(err.message)) { console.log('Chrome o sesión no disponible. Detenido.'); break; }
     }
     if (fails >= MAX_FAILS_IN_A_ROW) { console.log(`${MAX_FAILS_IN_A_ROW} fallas seguidas. Detenido.`); break; }
