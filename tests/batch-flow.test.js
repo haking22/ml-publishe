@@ -23,7 +23,7 @@ const legalFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-legal
 const timingsFile = path.join(fsSync.mkdtempSync(path.join(os.tmpdir(), 'mlp-timings-')), 'tiempos.jsonl');
 
 before(async () => {
-  stub('browser/chrome', { portFor: () => 9333, isLoggedIn: async () => true, isRunning: async () => true, openChrome: async () => {}, clearMercadoLibreCookies: async () => {} });
+  stub('browser/chrome', { portFor: () => 9333, isLoggedIn: async () => state.loggedIn !== false, isRunning: async () => true, openChrome: async () => {}, clearMercadoLibreCookies: async () => {} });
   stub('browser/publisher', {
     publishProperty: (...args) => state.publish(...args),
     downloadPhotos: async images => { state.downloads.push(images); return []; }
@@ -72,6 +72,7 @@ before(async () => {
 after(() => new Promise(resolve => server.close(resolve)));
 
 beforeEach(() => {
+  state.loggedIn = true;
   state.recorded = [];
   state.resolved = [];
   state.learned = {};
@@ -393,6 +394,17 @@ describe('Batch flow', () => {
     assert.equal(state.learnedNow.length, 0);
   });
 
+  test('without a Mercado Libre session the batch does not start and publishes nothing', async () => {
+    state.loggedIn = false;
+    let calls = 0;
+    state.publish = async () => { calls++; return { published: true, url: 'https://ml.example/12' }; };
+    const res = await post('/api/ml/batch', { source: 'https://plusval.com.do/propiedad/130', count: 1 });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /no tiene sesión iniciada/);
+    assert.equal(calls, 0);
+    assert.deepEqual(state.log, [], 'not even Plusval is read');
+  });
+
   test('Detener while the publication waits for the queue never publishes it', async () => {
     let calls = 0;
     state.publish = async () => { calls++; return { published: true, url: 'https://ml.example/9' }; };
@@ -413,6 +425,50 @@ describe('Batch flow', () => {
     assert.equal(calls, 0);
     assert.equal(events.find(e => e.type === 'item-done').message, 'Detenido antes de publicar');
     assert.equal(events.find(e => e.type === 'batch-done').published, 0);
+  });
+
+  test('Detener during a publication lets it finish and starts no other', async () => {
+    let release, calls = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    state.publish = async () => { calls++; await gate; return { published: true, url: 'https://ml.example/10' }; };
+    const source = ['120', '121', '122'].map(id => `https://plusval.com.do/propiedad/${id}`).join('\n');
+    const res = await post('/api/ml/batch', { source, count: 3 });
+    let batchId, stopStatus;
+    const events = await readBatch(res, async evt => {
+      if (evt.type === 'plan') batchId = evt.batchId;
+      // The first property is halfway through Mercado Libre's form when Detener is pressed.
+      if (evt.type === 'item-info' && evt.index === 0) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        stopStatus = (await post('/api/ml/batch/stop', { batchId })).status;
+        release();
+      }
+    });
+    assert.equal(stopStatus, 200);
+    assert.equal(calls, 1);
+    assert.deepEqual(events.filter(e => e.type === 'item-start').map(e => e.id), ['120']);
+    const done = events.find(e => e.type === 'batch-done');
+    assert.equal(done.published, 1);
+    assert.equal(done.cancelled, true);
+  });
+
+  test('Detener and leaving the page right away, as the button does, still starts no other', async () => {
+    let release, calls = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    state.publish = async () => { calls++; await gate; return { published: true, url: 'https://ml.example/11' }; };
+    const source = ['123', '124'].map(id => `https://plusval.com.do/propiedad/${id}`).join('\n');
+    const controller = new AbortController();
+    const res = await post('/api/ml/batch', { source, count: 2 }, controller.signal);
+    let batchId;
+    await readBatch(res, async evt => {
+      if (evt.type === 'plan') batchId = evt.batchId;
+      if (evt.type === 'item-info') {
+        await post('/api/ml/batch/stop', { batchId });
+        controller.abort();
+      }
+    }).catch(() => {});
+    release();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(calls, 1);
   });
 
   test('closing the page while an item fails does not hold the lock for the decision timeout', async () => {

@@ -22,7 +22,8 @@ const LOCATION_FOR_CITY = {
   'Boca Chica': ['Santo Domingo', 'Boca Chica'],
   'Los Alcarrizos': ['Santo Domingo', 'Los Alcarrizos'],
   'Bavaro - Punta Cana': ['La Altagracia', 'Lagunas de Nisibón'],
-  'La Altagracia': ['La Altagracia', 'Salvaleón de Higüey']
+  'La Altagracia': ['La Altagracia', 'Salvaleón de Higüey'],
+  'San Fco. de Macoris': ['Duarte', 'San Francisco de Macorís']
 };
 
 const ADDRESS_PLACEHOLDER = 'Incluye calle, número, comuna y ciudad.';
@@ -467,8 +468,21 @@ async function startNewListing(page) {
   await page.waitForURL(/publicar-inmueble/, { timeout: 20000 });
 }
 
+const categoryOf = property => CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
+
+// A tab opened ahead of time can be stale: left mid-way (only the sale/rent options on screen) by an attempt that
+// stopped. Every publication would then wait 30 s for a category that is not there, so it is trusted only when the
+// first step is showing; otherwise it starts again like a new tab.
+async function ensureCategoryStep(page, property, restart = startNewListing) {
+  const showing = await page.getByText(categoryOf(property), { exact: true }).first().waitFor({ timeout: 2500 }).then(() => true, () => false);
+  if (showing) return false;
+  trace('stale warm tab, starting over', page.url().slice(0, 120));
+  await restart(page);
+  return true;
+}
+
 async function chooseCategory(page, property, timeout = undefined) {
-  const category = CATEGORY_FOR_TYPE[property.propertyType] || 'Otras Propiedades';
+  const category = categoryOf(property);
   await page.getByText(category, { exact: true }).first().click({ timeout });
   await page.getByText(property.operation || 'Venta', { exact: true }).first().click({ timeout });
   await page.getByRole('button', { name: 'Confirmar' }).click({ timeout });
@@ -578,7 +592,7 @@ async function fillLocation(page, property, chosenAddress = null, learned = null
   if (!suggestion) {
     const target = [sector, city].filter(Boolean).join(', ');
     const err = new StopError(seen.length
-      ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta de la lista.`
+      ? `Mercado Libre sugirió direcciones, pero ninguna coincide con "${target}". Elige la correcta de la lista. Sugirió: ${[...new Set(seen)].slice(0, 5).join(' | ')}`
       : `Mercado Libre no sugirió ninguna dirección para "${target}". Escríbela en Chrome.`);
     err.task = 'location_task';
     if (seen.length) err.choice = { field: 'dirección', wanted: target, options: [...new Set(seen)] };
@@ -1060,6 +1074,7 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       stage('Abriendo formulario');
       lastChoice = null;
       if (!warmed) await startNewListing(page);
+      else await ensureCategoryStep(page, property);
     }
     for (const name of middle.slice(next)) {
       stage(name);
@@ -1102,4 +1117,4 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
 }
 
-module.exports = { publishProperty, readLocation, fieldChanges, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };
+module.exports = { LOCATION_FOR_CITY, ensureCategoryStep, publishProperty, readLocation, fieldChanges, prewarmListing, warmListingPage, pendingTasks, formIdOf, chooseOption, continueBlocked, suggestionMatches, deriveOptionalSpecs, deriveAmenitySwitches, deriveLandAccess, compressPhoto, photoCandidates, downloadPhotos, MAX_PHOTO_SIDE };

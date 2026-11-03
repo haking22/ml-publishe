@@ -161,7 +161,8 @@ async function listPropertyIds(searchUrl, needed, exclude = new Set()) {
 
   const found = [];
   const seen = new Set();
-  for (let page = 1; page <= 25 && found.length < needed; page++) {
+  // No page limit: the loop ends when Plusval runs out of results (a page with no new IDs, or an error page).
+  for (let page = 1; found.length < needed; page++) {
     base.searchParams.set('page', String(page));
     let text;
     try {

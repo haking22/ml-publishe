@@ -102,16 +102,49 @@ async function connect(port = PORT) {
   }
 }
 
-async function isLoggedIn(port = PORT) {
-  if (!(await isRunning(port))) return false;
+// A cookie is no proof of a login: `ssid` is also set for an anonymous visitor. Mercado Libre itself decides:
+// asked for the page where listings start, it answers a signed-in browser directly and sends everyone else to the login.
+const SESSION_PROBE_URL = 'https://www.mercadolibre.com.do/syi/core/list';
+const SESSION_PROBE_TIMEOUT_MS = 15000;
+// A fresh answer is reused briefly: the page polls this status and every batch, sync and listing action asks for it.
+const SESSION_CACHE_MS = 15000;
+const sessionCache = new Map();
+
+// 'in' | 'out' | 'unknown' from the probe's response. Only a redirect to the login counts as 'out';
+// a challenge page or a server error says nothing about the session, so it must not block a batch.
+function sessionFromProbe(status, location = '') {
+  if (status >= 300 && status < 400) return /\/(login|registration)(\/|\?|$)/i.test(location) ? 'out' : 'in';
+  if (status >= 200 && status < 300) return 'in';
+  return 'unknown';
+}
+
+async function checkSession(context) {
+  try {
+    const res = await context.request.get(SESSION_PROBE_URL, { maxRedirects: 0, timeout: SESSION_PROBE_TIMEOUT_MS, failOnStatusCode: false });
+    return sessionFromProbe(res.status(), res.headers().location || '');
+  } catch {
+    return 'unknown';
+  }
+}
+
+async function sessionState(port = PORT) {
+  if (!(await isRunning(port))) return 'out';
+  const cached = sessionCache.get(port);
+  if (cached && Date.now() - cached.at < SESSION_CACHE_MS) return cached.state;
   const { browser, context } = await connect(port);
   try {
-    const cookies = await context.cookies('https://www.mercadolibre.com.do');
-    return cookies.some(c => c.name === 'orgnickp' || c.name === 'ssid');
+    const state = await checkSession(context);
+    sessionCache.set(port, { state, at: Date.now() });
+    return state;
   } finally {
     // Disconnects Playwright only; the user's Chrome window stays open.
     await browser.close();
   }
+}
+
+// Not knowing is not a reason to stop: only a confirmed logout is.
+async function isLoggedIn(port = PORT) {
+  return (await sessionState(port)) !== 'out';
 }
 
 async function clearMercadoLibreCookies(port = PORT) {
@@ -119,6 +152,7 @@ async function clearMercadoLibreCookies(port = PORT) {
   const { browser, context } = await connect(port);
   try {
     await context.clearCookies({ origins: ['https://www.mercadolibre.com.do', 'https://mercadolibre.com.do'] });
+    sessionCache.delete(port);
     return true;
   } finally {
     await browser.close();
@@ -130,4 +164,4 @@ function launchDedicated(port, profileDir, url = 'https://www.mercadolibre.com.d
   child.unref();
 }
 
-module.exports = { ensureOpenTab, openChrome, connect, isRunning, isLoggedIn, clearMercadoLibreCookies, launchDedicated, portFor, profileFor };
+module.exports = { ensureOpenTab, openChrome, connect, isRunning, isLoggedIn, sessionState, sessionFromProbe, checkSession,clearMercadoLibreCookies, launchDedicated, portFor, profileFor };

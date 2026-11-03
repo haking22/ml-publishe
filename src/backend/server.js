@@ -22,6 +22,8 @@ const auth = require('./auth');
 const { normalizeVideoUrl } = require('./video-url');
 
 const { corsMiddleware } = require('./cors');
+const { errorHandler } = require('./error-handler');
+const { installProcessGuards } = require('./process-guards');
 
 const app = express();
 // Railway and most hosts terminate TLS in a proxy; trust it so secure cookies and req.ip work.
@@ -181,7 +183,9 @@ function startStream(res) {
 }
 
 async function requireSession(user) {
-  if (!(await chrome.isLoggedIn(chrome.portFor(user)))) throw new Error('Abre Chrome e inicia sesión en Mercado Libre primero');
+  if (!(await chrome.isLoggedIn(chrome.portFor(user)))) {
+    throw new Error('Mercado Libre no tiene sesión iniciada en el Chrome de la app. Abre Chrome, inicia sesión en Mercado Libre y vuelve a intentar.');
+  }
 }
 
 // A location the user fixed is learned for the next property in the same Plusval sector; a learned one that worked counts a use.
@@ -268,10 +272,11 @@ app.post('/api/ml/errors/close', async (req, res) => {
   res.json({ ok: true });
 });
 
-// One request publishes at most a tanda of 50; the page sends a longer list as consecutive tandas.
-const MAX_BATCH = 50;
-// How many missing properties "Ver lo que falta" lists at once.
-const MAX_LIST = 2000;
+// A batch has no size limit: without an explicit count it takes every new property the source lists.
+const batchCount = value => {
+  const n = Math.floor(Number(value));
+  return n >= 1 ? n : Infinity;
+};
 const PAUSE_BETWEEN_MS = 300;
 // Breathing room before the automatic retry of a stalled publication.
 const AUTO_RETRY_PAUSE_MS = Number(process.env.AUTO_RETRY_PAUSE_MS) || 2000;
@@ -310,7 +315,7 @@ app.post('/api/ml/batch/count', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'No estás loggeado' });
   const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
   try {
-    const plan = await resolveBatch(user, req.body?.source, MAX_LIST, published);
+    const plan = await resolveBatch(user, req.body?.source, Infinity, published);
     res.json({ count: plan.ids.length, skipped: plan.skipped.length, ids: plan.ids });
   } catch (err) {
     res.json({ count: 0, error: err.message });
@@ -334,7 +339,7 @@ app.post('/api/ml/batch', async (req, res) => {
   let closedEarly = false;
   res.on('close', () => { closedEarly = !res.writableFinished; });
   const user = auth.currentUser(req);
-  const count = Math.min(MAX_BATCH, Math.max(1, Math.floor(Number(req.body?.count) || MAX_BATCH)));
+  const count = batchCount(req.body?.count);
   await requireSession(user);
   const published = new Set((await registry.getUserInventory(user)).map(row => String(row.property_id)));
   const plan = await resolveBatch(user, req.body?.source, count, published);
@@ -359,7 +364,7 @@ app.post('/api/ml/batch', async (req, res) => {
       cancelled = !res.writableFinished;
       activeBatches.delete(batchId);
     });
-    send({ type: 'plan', batchId, ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: count });
+    send({ type: 'plan', batchId, ids: plan.ids, skipped: plan.skipped, invalid: plan.invalid, requested: Number.isFinite(count) ? count : null });
 
     const summary = { published: 0, failed: 0 };
     let chromeDown = null;
@@ -504,7 +509,7 @@ const statusOf = check => (check.available === true ? 'available' : check.availa
 
 // Plusval answers in about a second per property, so a few checks run at once instead of one after another.
 // Kept modest so Plusval is not hammered; VALIDATE_CONCURRENCY changes it.
-const VALIDATE_CONCURRENCY = Math.max(1, Number(process.env.VALIDATE_CONCURRENCY) || 8);
+const VALIDATE_CONCURRENCY = Math.max(1, Number(process.env.VALIDATE_CONCURRENCY) || 16);
 
 // Checks every published property still exists on Plusval, a few at a time, and streams each result as it lands.
 app.post('/api/inventory/validate', async (req, res) => {
@@ -651,6 +656,129 @@ app.post('/api/listings/delete', async (req, res) => {
   res.status(result.ok ? 200 : 502).json({ ok: result.ok, message: result.message });
 });
 
+// "Pausar todas" and "Eliminar todas" act on every listing Plusval no longer lists: pause the active ones, delete the
+// paused ones. Each listing takes a while on Mercado Libre, so they run as background jobs: the page only starts one
+// and reads its progress, and can be closed meanwhile. Each listing goes through the same checks as the single
+// button (Plusval re-checked now), and only one job of each kind runs per user.
+const BULK_ACTIONS = {
+  pause: {
+    eligible: row => row.plusval_status === 'unavailable' && !row.paused_at && !row.ml_closed_at,
+    none: 'No hay anuncios activos que ya no estén en Plusval',
+    busy: 'Ya se están pausando anuncios',
+    needPaused: false,
+    run: (code, port) => pauseListing(code, { port }),
+    record: (user, id) => registry.markPaused(user, id),
+    done: 'pausado'
+  },
+  delete: {
+    eligible: row => row.plusval_status === 'unavailable' && row.paused_at && !row.ml_closed_at,
+    none: 'No hay anuncios pausados que ya no estén en Plusval',
+    busy: 'Ya se están eliminando anuncios',
+    needPaused: true,
+    run: (code, port) => deleteListing(code, { port }),
+    record: (user, id) => registry.markClosed(user, id),
+    done: 'eliminado'
+  }
+};
+const bulkJobs = new Map();
+const bulkKey = (action, user) => `${action}:${user}`;
+const BULK_MAX_FAILS_IN_A_ROW = 5;
+// One line per step of a job, so a run that stops can be explained after a restart wipes the job from memory.
+const BULK_LOG = process.env.BULK_LOG_FILE || path.join(__dirname, '..', '..', 'data', 'acciones-en-lote.jsonl');
+async function logBulk(user, action, entry) {
+  const line = { at: new Date().toISOString(), user, action, ...entry };
+  console.log('[en-lote]', JSON.stringify(line));
+  try {
+    await fs.mkdir(path.dirname(BULK_LOG), { recursive: true });
+    await fs.appendFile(BULK_LOG, `${JSON.stringify(line)}\n`);
+  } catch (err) {
+    // Losing a log line must never stop the job.
+    console.error('No se pudo guardar el registro de la acción en lote:', err.message);
+  }
+}
+
+async function runBulk(user, action, ids, job) {
+  const spec = BULK_ACTIONS[action];
+  let failsInARow = 0;
+  try {
+    for (const id of ids) {
+      if (job.stopped) break;
+      job.current = id;
+      const startedAt = Date.now();
+      let outcome = spec.done, error = null;
+      try {
+        const guard = await guardListingAction(user, id, { needPaused: spec.needPaused });
+        if (guard.error) {
+          job.failed.push({ id, error: guard.error });
+          outcome = 'omitido'; error = guard.error;
+        } else {
+          const result = await registry.exclusive(() => spec.run(guard.code, chrome.portFor(user)));
+          if (result.ok) {
+            await spec.record(user, guard.item.property_id);
+            job.succeeded++;
+            failsInARow = 0;
+            // Mercado Libre no longer lists it: counted as done, and the log says it was already gone.
+            if (result.alreadyGone) outcome = 'ya cerrado';
+          } else {
+            job.failed.push({ id, error: result.message });
+            failsInARow++;
+            outcome = 'fallo'; error = result.message;
+          }
+        }
+      } catch (err) {
+        job.failed.push({ id, error: err.message });
+        failsInARow++;
+        outcome = 'excepcion'; error = err.message;
+      }
+      job.done++;
+      await logBulk(user, action, { event: 'item', id, outcome, error, ms: Date.now() - startedAt, done: job.done, total: job.total });
+      if (failsInARow >= BULK_MAX_FAILS_IN_A_ROW) {
+        job.halted = `Se detuvo tras ${BULK_MAX_FAILS_IN_A_ROW} fallos seguidos en Mercado Libre. Revisa que la sesión siga abierta en Chrome.`;
+        break;
+      }
+    }
+  } finally {
+    job.running = false;
+    job.current = null;
+    job.finishedAt = new Date().toISOString();
+    await logBulk(user, action, { event: 'fin', succeeded: job.succeeded, failed: job.failed.length, done: job.done, total: job.total, stopped: job.stopped, halted: job.halted });
+  }
+}
+
+for (const [action, route] of [['pause', 'pause-all'], ['delete', 'delete-all']]) {
+  const spec = BULK_ACTIONS[action];
+
+  app.get(`/api/listings/${route}`, (req, res) => {
+    const user = auth.currentUser(req);
+    if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+    res.json({ job: bulkJobs.get(bulkKey(action, user)) || null });
+  });
+
+  app.post(`/api/listings/${route}`, async (req, res) => {
+    const user = auth.currentUser(req);
+    if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+    const running = bulkJobs.get(bulkKey(action, user));
+    if (running?.running) return res.status(409).json({ error: spec.busy, job: running });
+    const ids = (await registry.getUserInventory(user)).filter(spec.eligible).map(row => String(row.property_id));
+    if (!ids.length) return res.status(400).json({ error: spec.none });
+    await requireSession(user);
+    const job = { action, running: true, stopped: false, total: ids.length, done: 0, succeeded: 0, failed: [], current: null, halted: null, startedAt: new Date().toISOString(), finishedAt: null };
+    bulkJobs.set(bulkKey(action, user), job);
+    await logBulk(user, action, { event: 'inicio', total: ids.length });
+    runBulk(user, action, ids, job).catch(err => { job.halted = `Se detuvo por un error: ${err.message}`; });
+    res.status(202).json({ job });
+  });
+
+  // Stops after the listing in progress; that one finishes so it is never left half done.
+  app.post(`/api/listings/${route}/stop`, (req, res) => {
+    const user = auth.currentUser(req);
+    if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+    const job = bulkJobs.get(bulkKey(action, user));
+    if (job?.running) job.stopped = true;
+    res.json({ job: job || null });
+  });
+}
+
 app.get('/api/inventory', async (req, res) => {
   const user = auth.currentUser(req);
   const inventory = await registry.getUserInventory(user);
@@ -679,10 +807,7 @@ app.use('/remoto', (req, res) => {
   remoteProxy.web(req, res);
 });
 
-app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(400).json({ error: err.message });
-});
+app.use(errorHandler);
 
 // Re-checks each published property on Plusval 30 days after publication (and every 30 days after that).
 // It only records the result; pausing or deleting always needs a click.
@@ -724,6 +849,7 @@ function start() {
 }
 
 if (require.main === module) {
+  installProcessGuards();
   start();
   startValidationScheduler();
 }
