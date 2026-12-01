@@ -135,11 +135,7 @@ async function renderChrome(error) {
         renderChrome(err.message);
       }
     };
-    const remote = session.remote
-      ? el('a', { className: 'btn', href: '/remoto/vnc.html?path=remoto/websockify&autoconnect=true&resize=scale', target: '_blank', rel: 'noopener', textContent: 'Ver Chrome del servidor' })
-      : null;
-    // replaceChildren does not skip null the way el() does, so a missing remote link would print "null".
-    box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn, ...(remote ? [remote] : []));
+    box.replaceChildren(el('span', { className: `dot ${dot}` }), el('span', { textContent: error || label }), btn);
   } finally {
     renderingChrome = false;
   }
@@ -388,7 +384,6 @@ let validating = false;
 
 async function validateInventory() {
   const out = $('#inventoryContent');
-  const btn = $('#validateBtn');
   if (validating) return;
   validating = true;
   // The button stays enabled so keyboard focus is kept; a flag blocks a second run.
@@ -440,7 +435,7 @@ async function validateInventory() {
   }
 }
 
-// Pausing or deleting changes a live Mercado Libre listing, so each click asks first and the server re-checks Plusval.
+// Pausing, deleting or reactivating changes a live Mercado Libre listing, so each click asks first and the server re-checks Plusval.
 async function listingAction(btn, path, item, question) {
   if (!confirm(question)) return;
   btn.disabled = true;
@@ -466,7 +461,14 @@ const shortDate = value => new Date(value).toLocaleDateString('es-DO');
 function pauseCell(item) {
   if (item.plusvalStatus !== 'unavailable' || item.pausedAt) return muted('No aplica');
   return el('button', { type: 'button', className: 'action-btn', textContent: 'Pausar', 'aria-label': `Pausar ${item.title}`,
-    onclick: e => listingAction(e.currentTarget, '/api/listings/pause', item, `¿Pausar "${item.title}" en Mercado Libre?\n\nYa no aparece disponible en Plusval. Podrás reactivarla después desde Mercado Libre.`) });
+    onclick: e => listingAction(e.currentTarget, '/api/listings/pause', item, `¿Pausar "${item.title}" en Mercado Libre?\n\nYa no aparece disponible en Plusval. Podrás reactivarla después desde aquí si vuelve a Plusval.`) });
+}
+
+// A paused listing whose property Plusval lists again can go live again.
+function reactivateCell(item) {
+  if (item.plusvalStatus !== 'available' || !item.pausedAt) return muted('No aplica');
+  return el('button', { type: 'button', className: 'action-btn', textContent: 'Reactivar', 'aria-label': `Reactivar ${item.title}`,
+    onclick: e => listingAction(e.currentTarget, '/api/listings/reactivate', item, `¿Reactivar "${item.title}" en Mercado Libre?\n\nVuelve a estar disponible en Plusval; se comprueba otra vez antes de tocar el anuncio.`) });
 }
 
 function deleteCell(item) {
@@ -478,7 +480,7 @@ function deleteCell(item) {
 // One row per published property. Plusval status is only known after a validation run.
 function inventoryTable(items) {
   // The Plusval state decides the next step, so it sits right after the title.
-  const heads = ['Propiedad', 'Plusval', 'Publicada', 'Última validación', 'En Mercado Libre', 'Enlaces', 'Pausar', 'Eliminar'];
+  const heads = ['Propiedad', 'Plusval', 'Publicada', 'Última validación', 'En Mercado Libre', 'Enlaces', 'Pausar', 'Eliminar', 'Reactivar'];
   const head = el('thead', {}, el('tr', {}, ...heads.map(text => el('th', { scope: 'col', textContent: text }))));
   const body = el('tbody', {}, ...items.map(item => {
     const plusval = item.plusvalStatus === 'unavailable'
@@ -497,7 +499,8 @@ function inventoryTable(items) {
       el('td', {}, mlState),
       el('td', {}, plusvalLink, ' · ', mlLink),
       el('td', {}, pauseCell(item)),
-      el('td', {}, deleteCell(item)));
+      el('td', {}, deleteCell(item)),
+      el('td', {}, reactivateCell(item)));
   }));
   return el('div', { className: 'table-wrap' },
     el('table', { className: 'inv-table' },
@@ -505,8 +508,10 @@ function inventoryTable(items) {
       head, body));
 }
 
-// Needs a look: not checked yet, or Plusval says it is gone. Everything else is only noise on this screen.
-const needsReview = item => item.plusvalStatus === 'unavailable' || !item.lastValidatedAt;
+// Needs a look: not checked yet, Plusval says it is gone, or it is paused but back on Plusval (it can be reactivated).
+// Everything else is only noise on this screen.
+const canReactivate = item => item.plusvalStatus === 'available' && Boolean(item.pausedAt);
+const needsReview = item => item.plusvalStatus === 'unavailable' || !item.lastValidatedAt || canReactivate(item);
 // The type is not stored on its own: the title starts with it ("Apartamento en venta…"), so the title covers it.
 const matchesInventory = (item, query) => [item.title, item.id, item.mlItemId, item.mlUrl]
   .some(value => String(value || '').toLowerCase().includes(query));
@@ -540,7 +545,8 @@ async function loadInventory(extra = inventoryExtra) {
         el('h3', { textContent: `Alerta: ${gone.length} ${gone.length === 1 ? 'propiedad ya no está' : 'propiedades ya no están'} en Plusval` }),
         el('ul', {}, ...gone.map(i => el('li', { textContent: i.title || `Propiedad ${i.id}` })))) : null,
       bulkBlock('pause', gone.filter(i => !i.pausedAt).length),
-      bulkBlock('delete', gone.filter(i => i.pausedAt).length));
+      bulkBlock('delete', gone.filter(i => i.pausedAt).length),
+      bulkBlock('reactivate', data.items.filter(canReactivate).length));
     // A search looks through every property, not only the ones that need review.
     const query = inventoryQuery.trim().toLowerCase();
     const all = query ? data.items.filter(item => matchesInventory(item, query)) : showAllInventory ? data.items : review;
@@ -561,6 +567,8 @@ async function loadInventory(extra = inventoryExtra) {
         el('h2', { textContent: 'Validación de propiedades' }),
         el('p', { className: 'muted validate-hint', textContent: 'Comprueba en Plusval si cada propiedad publicada sigue disponible. Las que ya no están aparecen en una alerta.' }),
         validate,
+        // Right under "Validar propiedades", so it is the first thing seen on this tab.
+        pausedSyncBlock(),
         summary),
       ...extra,
       el('div', { className: 'inventory-block' },
@@ -572,12 +580,13 @@ async function loadInventory(extra = inventoryExtra) {
         pager));
     watchBulk('pause');
     watchBulk('delete');
+    watchBulk('reactivate');
   } catch (err) {
     content.replaceChildren(el('p', { className: 'err-text', textContent: `Error: ${err.message}` }));
   }
 }
 
-// "Pausar todas" and "Eliminar todas" run on the server in the background: the page starts one and then reads its
+// "Pausar todas", "Eliminar todas" and "Reactivar todas" run on the server in the background: the page starts one and then reads its
 // progress every few seconds. Closing or reloading the page does not stop it; coming back shows where it is.
 const BULK_UI = {
   pause: {
@@ -601,8 +610,74 @@ const BULK_UI = {
     failed: n => (n === 1 ? '1 no se pudo eliminar y sigue en la tabla con su botón Eliminar' : `${n} no se pudieron eliminar y siguen en la tabla con su botón Eliminar`),
     finished: 'Eliminación terminada',
     danger: true
+  },
+  reactivate: {
+    route: '/api/listings/reactivate-all',
+    button: n => (n === 1 ? 'Reactivar la pausada' : `Reactivar las ${n} pausadas`),
+    intro: n => (n === 1 ? '1 anuncio pausado vuelve a estar en Plusval.' : `${n} anuncios pausados vuelven a estar en Plusval. Puedes reactivarlos todos de una vez.`),
+    confirm: n => `¿Reactivar ${n === 1 ? 'el anuncio' : `${n} anuncios`} en Mercado Libre?\n\nSolo los pausados que vuelven a estar en Plusval; cada uno se vuelve a comprobar antes.`,
+    running: 'Reactivando en Mercado Libre',
+    doneOne: 'reactivado', doneMany: 'reactivados',
+    failed: n => (n === 1 ? '1 no se pudo reactivar y sigue en la tabla con su botón Reactivar' : `${n} no se pudieron reactivar y siguen en la tabla con su botón Reactivar`),
+    finished: 'Reactivación terminada',
+    danger: false
   }
 };
+// Step before "Reactivar": Mercado Libre's paused listings are read first, then each one is compared with Plusval.
+// What Plusval lists again gets the Reactivar button.
+function pausedSyncBlock() {
+  const status = el('p', { id: 'pausedSyncStatus', className: 'muted', role: 'status', tabIndex: -1 });
+  status.setAttribute('aria-live', 'polite');
+  const alertBox = el('div');
+  const btn = el('button', { type: 'button', id: 'pausedSyncBtn', className: 'action-btn', textContent: 'Reactivar las pausadas que siguen en Plusval' });
+  const stop = el('button', { type: 'button', className: 'action-btn', textContent: 'Detener', hidden: true });
+  const controller = { current: null };
+  btn.onclick = async () => {
+    if (!confirm('Voy a leer las pausadas de Mercado Libre (en una ventana de Chrome minimizada), compararlas con Plusval y reactivar las que sigan disponibles allí.\n\n¿Continuar?')) return;
+    if (!session.loggedIn) await renderChrome();
+    if (!session.loggedIn) { status.textContent = 'Abre Chrome e inicia sesión en Mercado Libre con el botón de arriba a la derecha.'; return; }
+    controller.current = new AbortController();
+    let syncId = null, result = null;
+    btn.disabled = true; stop.hidden = false; stop.disabled = false; stop.textContent = 'Detener';
+    stop.onclick = () => {
+      stop.disabled = true; stop.textContent = 'Deteniendo…';
+      const asked = syncId
+        ? fetch('/api/ml/batch/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ batchId: syncId }) }).catch(() => {})
+        : Promise.resolve();
+      asked.finally(() => controller.current.abort());
+    };
+    status.textContent = 'Abriendo Mercado Libre…';
+    try {
+      await streamFrom('/api/inventory/sync-paused', {}, evt => {
+        if (evt.type === 'start') syncId = evt.batchId;
+        else if (evt.type === 'phase') status.textContent = evt.phase === 'leyendo' ? 'Leyendo tus anuncios pausados en Mercado Libre…' : `Comparando con Plusval las ${evt.total} pausadas de tu inventario…`;
+        else if (evt.type === 'page') status.textContent = `Leyendo tus anuncios pausados… página ${evt.page} (${evt.found} anuncios)`;
+        else if (evt.type === 'progress') status.textContent = `Comparando con Plusval… ${evt.done} de ${evt.total} · ya disponibles en Plusval: ${evt.reactivables}`;
+        else if (evt.type === 'captcha') alertBox.replaceChildren(el('p', { className: evt.state === 'pending' ? 'err-text' : 'muted', textContent: evt.message }));
+        else if (evt.type === 'done') result = evt.result;
+        else if (evt.type === 'error') throw new Error(evt.message);
+      }, controller.current.signal);
+    } catch (err) {
+      if (err.name !== 'AbortError') { status.textContent = `No se pudo cargar: ${err.message}`; btn.disabled = false; stop.hidden = true; return; }
+    }
+    btn.disabled = false; stop.hidden = true; alertBox.replaceChildren();
+    if (!result) { status.textContent = 'Detenido. Lo ya comparado quedó guardado.'; await loadInventory(); return; }
+    // The table is read again so the Reactivar buttons and the bulk block show what was found.
+    await loadInventory();
+    const done = $('#pausedSyncStatus');
+    if (!done) return;
+    const parts = [`${result.leidas} pausadas en Mercado Libre`, `${result.en_inventario ?? 0} están en tu inventario`, `${result.reactivables?.length ?? 0} ya vuelven a estar en Plusval`];
+    if (result.fuera_del_inventario) parts.push(`${result.fuera_del_inventario} no están en tu inventario`);
+    if (result.sin_comprobar?.length) parts.push(`${result.sin_comprobar.length} no se pudieron comprobar en Plusval`);
+    // No focus() here: it would pull the user out of whatever they are doing when a long run ends.
+    done.textContent = `${result.detenido ? 'Detenido. ' : ''}${parts.join(' · ')}.`;
+    // Same screen, next step: reactivating what was found. The click on the button was already the go-ahead, so no
+    // second question appears minutes later while the user is busy elsewhere.
+    if (!result.detenido && result.reactivables?.length) await startBulk('reactivate', result.reactivables.length, { confirmed: true });
+  };
+  return el('div', { className: 'bulk-action' }, el('p', { textContent: 'Lee todas las pausadas de Mercado Libre, las compara con Plusval y reactiva las que siguen disponibles allí.' }), btn, stop, alertBox, status);
+}
+
 const bulkTimers = {};
 const LOST_JOB = 'Se perdió el avance porque el servidor se reinició. Lo que quedó sin hacer sigue en la tabla; pulsa el botón otra vez para continuar.';
 
@@ -696,9 +771,9 @@ async function watchBulk(action) {
   }, 3000);
 }
 
-async function startBulk(action, count) {
+async function startBulk(action, count, { confirmed = false } = {}) {
   const ui = BULK_UI[action];
-  if (!confirm(ui.confirm(count))) return;
+  if (!confirmed && !confirm(ui.confirm(count))) return;
   const start = $(`#${action}AllBtn`);
   if (start) start.disabled = true;
   try {
@@ -808,7 +883,9 @@ $('#syncMl').addEventListener('click', async () => {
   try {
     await streamFrom('/api/inventory/sync', {}, evt => {
       if (evt.type === 'start') syncId = evt.batchId;
-      else if (evt.type === 'phase') label.textContent = evt.phase === 'leyendo' ? 'Leyendo tus anuncios activos en Mercado Libre…' : `Comparando ${evt.total} anuncios con tu inventario…`;
+      else if (evt.type === 'phase') label.textContent = evt.phase === 'leyendo' ? 'Leyendo tus anuncios activos en Mercado Libre…'
+        : evt.phase === 'quitando' ? `Comprobando en Mercado Libre las ${evt.total} propiedades del inventario que no están activas…`
+        : `Comparando ${evt.total} anuncios con tu inventario…`;
       else if (evt.type === 'page') label.textContent = `Leyendo tus anuncios activos… página ${evt.page} (${evt.found} anuncios)`;
       else if (evt.type === 'progress') label.textContent = `Comparando… ${evt.done} de ${evt.total} · faltan en el inventario: ${evt.por_agregar}`;
       else if (evt.type === 'captcha') {
@@ -828,6 +905,8 @@ $('#syncMl').addEventListener('click', async () => {
   btn.disabled = false;
   if (!result) { out.replaceChildren(message('warn', 'Sincronización detenida. No se agregó nada.')); return; }
   renderSyncResult(out, result);
+  // Rows removed because Mercado Libre no longer lists them must leave the table now, not on the next reload.
+  if (result.quitadas?.length) loadInventory();
 });
 
 // Properties Plusval no longer lists: each listing can be paused on Mercado Libre, one by one or all together.
@@ -876,14 +955,16 @@ function renderSyncResult(out, r) {
   const lines = [
     `Anuncios activos leídos: ${r.leidos ?? 0}`,
     `Ya estaban en tu inventario: ${r.ya_en_inventario ?? 0}`,
-    `Faltan en tu inventario y siguen en Plusval: ${r.por_agregar?.length ?? 0}`
+    `Faltan en tu inventario y siguen en Plusval: ${r.por_agregar?.length ?? 0}`,
+    `Quitadas del inventario (ya no están en Mercado Libre): ${r.quitadas?.length ?? 0}`
   ];
   const parts = [
     el('p', { className: 'note', textContent: r.detenido ? 'Detenida antes de terminar. Resultado parcial, no se agregó nada.' : lines.join(' · ') }),
     unavailableList(r.no_disponibles),
     list('Sin ID de Plusval en la descripción', r.sin_id, c => `Anuncio MRD-${c}`),
     list('Su ID de Plusval ya tiene fila en el inventario', r.ya_existe_por_id, i => `Propiedad ${i.id} (anuncio MRD-${i.code})`),
-    list('No se pudieron leer', r.errores, i => `MRD-${i.code}: ${i.motivo}`)
+    list('No se pudieron leer', r.errores, i => `MRD-${i.code}: ${i.motivo}`),
+    list('No se pudo comprobar en Mercado Libre (siguen en el inventario)', r.sin_comprobar_ml, i => `MRD-${i.code}: ${i.motivo}`)
   ];
   if (r.por_agregar?.length && !r.detenido) {
     parts.push(list('Se agregarán al inventario', r.por_agregar, i => `Propiedad ${i.id} · ${i.title}`));

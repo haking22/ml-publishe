@@ -4,13 +4,12 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const express = require('express');
-const httpProxy = require('http-proxy');
 const chrome = require('../browser/chrome');
 const { publishProperty, prewarmListing, downloadPhotos } = require('../browser/publisher');
 const { scrapeProperty, extractPropertyId, listPropertyIds } = require('./services/scraper');
 const { checkAvailability } = require('./services/availability');
-const { pauseListing, deleteListing, mlCodeFromUrl, readActiveListings, readListingDescription, openListingSession } = require('../browser/listings');
-const { syncInventory } = require('./services/ml-sync');
+const { pauseListing, deleteListing, reactivateListing, mlCodeFromUrl, readActiveListings, readPausedListings, readListingDescription, openListingSession, checkListingPresence } = require('../browser/listings');
+const { syncInventory, findGoneFromMercadoLibre } = require('./services/ml-sync');
 const { isCrmListUrl, listCrmPropertyIds } = require('../browser/crm');
 const registry = require('./registry');
 const { recordError, resolveErrors } = require('./publish-errors');
@@ -20,21 +19,21 @@ const auth = require('./auth');
 const { normalizeVideoUrl } = require('./video-url');
 
 const { corsMiddleware } = require('./cors');
+const { securityHeaders, csrfGuard, rateLimit, forceHttps, securityLog } = require('./security');
 const { errorHandler } = require('./error-handler');
 const { installProcessGuards } = require('./process-guards');
 
 const app = express();
 // Railway and most hosts terminate TLS in a proxy; trust it so secure cookies and req.ip work.
 app.set('trust proxy', 1);
+app.use(forceHttps());
+app.use(securityHeaders());
 app.use(corsMiddleware());
+app.use(csrfGuard());
+// A brake for floods only: the page asks for a few things per second at most.
+app.use('/api', rateLimit({ windowMs: 10 * 60 * 1000, max: 6000, event: 'api_flood' }));
 app.use(express.json({ limit: '1mb' }));
 app.disable('x-powered-by');
-app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  next();
-});
 
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
@@ -45,7 +44,13 @@ app.use((req, res, next) => {
   res.redirect('/login.html');
 });
 
-app.post('/api/login', async (req, res) => {
+// A person mistyping a password sends a few requests; a script guessing passwords sends hundreds.
+const loginLimit = rateLimit({ windowMs: 10 * 60 * 1000, max: 30, event: 'login_flood', message: 'Demasiados intentos de entrar desde esta red. Espera unos minutos.' });
+const registerLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, event: 'register_flood', message: 'Demasiadas cuentas nuevas desde esta red. Intenta más tarde.' });
+// REGISTRATION_OPEN=false closes sign-up: accounts are then created with `npm run add-user`.
+const REGISTRATION_OPEN = !/^(0|false|no)$/i.test(process.env.REGISTRATION_OPEN || '');
+
+app.post('/api/login', loginLimit, async (req, res) => {
   const result = await auth.login(req, String(req.body?.user || ''), String(req.body?.password || ''));
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   res.setHeader('Set-Cookie', result.cookie);
@@ -53,7 +58,11 @@ app.post('/api/login', async (req, res) => {
 });
 
 // Anyone can create an account. Each account has its own Chrome profile and Mercado Libre login.
-app.post('/api/register', async (req, res) => {
+app.post('/api/register', registerLimit, async (req, res) => {
+  if (!REGISTRATION_OPEN) {
+    securityLog('register_closed', req);
+    return res.status(403).json({ error: 'El registro de cuentas nuevas está cerrado. Pide acceso a quien administra la app.' });
+  }
   const user = String(req.body?.user || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   if (!/^[a-z0-9_.-]{3,30}$/.test(user)) return res.status(400).json({ error: 'Usuario: de 3 a 30 caracteres, solo letras, números, _ . -' });
@@ -95,11 +104,14 @@ app.get('/api/profile', async (req, res) => {
   res.json({ phone: profile?.phone || '', whatsapp: profile?.whatsapp || '', video: profile?.video_url || '' });
 });
 
+const PHONE_FORMAT = /^[0-9+()\-.\s]{0,30}$/;
+
 app.post('/api/profile', async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'Tu sesión venció. Entra de nuevo.' });
   const phone = String(req.body?.phone || '').trim();
   const whatsapp = String(req.body?.whatsapp || '').trim();
+  if (!PHONE_FORMAT.test(phone) || !PHONE_FORMAT.test(whatsapp)) return res.status(400).json({ error: 'Teléfono y WhatsApp: solo números, espacios y + - ( ) . (máximo 30 caracteres)' });
   const video = normalizeVideoUrl(req.body?.video);
   if (video === null) return res.status(400).json({ error: 'Pega un enlace de YouTube o Matterport que empiece con https:// y tenga máximo 120 caracteres' });
   if (await auth.saveUserProfile(user, phone, whatsapp, video)) {
@@ -171,7 +183,7 @@ app.post('/api/chrome/open', async (req, res) => {
 app.get('/api/chrome/status', async (req, res) => {
   const port = chrome.portFor(auth.currentUser(req));
   const open = await chrome.isRunning(port);
-  res.json({ open, loggedIn: open ? await chrome.isLoggedIn(port) : false, remote: Boolean(REMOTE_VIEW_URL) });
+  res.json({ open, loggedIn: open ? await chrome.isLoggedIn(port) : false });
 });
 
 function startStream(res) {
@@ -525,7 +537,9 @@ app.post('/api/inventory/validate', async (req, res) => {
 });
 
 // Reads the user's active Mercado Libre listings and compares them with the inventory (read-only on Mercado Libre).
-// With apply false it only reports what is missing; the inventory is changed only through /api/inventory/sync/add.
+// With apply false it only reports what is missing. It also removes from the inventory the rows whose listing
+// Mercado Libre no longer shows (not active and not paused): a soft delete, the same as deleting it from the panel.
+// Adding rows still goes through /api/inventory/sync/add.
 app.post('/api/inventory/sync', async (req, res) => {
   const user = auth.currentUser(req);
   if (!user) return res.status(401).json({ error: 'No estás loggeado' });
@@ -558,10 +572,82 @@ app.post('/api/inventory/sync', async (req, res) => {
           insertIfMissing: async () => false,
           onProgress: e => send({ type: 'progress', ...e })
         });
+        if (!stopped) {
+          // Rows missing from the active list may still be paused: each one is searched on Mercado Libre before it goes.
+          const activeCodes = new Set(listings.map(l => l.code));
+          send({ type: 'phase', phase: 'quitando', total: inventoryRows.length });
+          const gone = await findGoneFromMercadoLibre({
+            inventoryRows, activeCodes, shouldStop,
+            checkPresence: code => checkListingPresence(session.page, code)
+          });
+          for (const row of gone.quitar) await registry.markClosed(user, row.property_id);
+          result.quitadas = gone.quitar.map(row => row.property_id);
+          result.sin_comprobar_ml = gone.sin_comprobar;
+          if (gone.detenido) result.detenido = true;
+        }
         send({ type: 'done', result });
       } finally {
         await session.close();
       }
+    });
+  } catch (err) {
+    console.error(err);
+    send(err.stopped ? { type: 'done', result: { detenido: true } } : { type: 'error', message: err.message });
+  }
+  res.end();
+});
+
+// Step before "Reactivar": reads every PAUSED listing on Mercado Libre, records which inventory rows are paused there,
+// and checks each of those properties on Plusval. The ones Plusval lists again are the ones the table offers to reactivate.
+// Read-only on Mercado Libre; it only updates the inventory's own paused and Plusval status.
+app.post('/api/inventory/sync-paused', async (req, res) => {
+  const user = auth.currentUser(req);
+  if (!user) return res.status(401).json({ error: 'No estás loggeado' });
+  await requireSession(user);
+  const send = startStream(res);
+  const syncId = crypto.randomUUID();
+  let stopped = false;
+  activeBatches.set(syncId, { owner: user, stop: () => { stopped = true; } });
+  res.on('close', () => {
+    if (!res.writableFinished) stopped = true;
+    activeBatches.delete(syncId);
+  });
+  send({ type: 'start', batchId: syncId });
+  try {
+    await registry.exclusive(async () => {
+      const session = await openListingSession(chrome.portFor(user));
+      let listings;
+      try {
+        send({ type: 'phase', phase: 'leyendo' });
+        ({ listings } = await readPausedListings(session, {
+          onPage: e => send({ type: 'page', ...e }), onCaptcha: e => send({ type: 'captcha', ...e }), shouldStop: () => stopped
+        }));
+      } finally {
+        await session.close();
+      }
+      if (stopped) { send({ type: 'done', result: { detenido: true, leidas: listings.length } }); return; }
+      const inventory = await registry.getUserInventory(user);
+      const byCode = new Map(inventory.map(row => [mlCodeFromUrl(row.ml_url) || String(row.ml_item_id || '').replace(/\D/g, ''), row]));
+      const matched = listings.map(l => byCode.get(l.code)).filter(Boolean);
+      const result = { leidas: listings.length, en_inventario: matched.length, fuera_del_inventario: listings.length - matched.length, reactivables: [], siguen_sin_plusval: 0, sin_comprobar: [], marcadas: 0 };
+      send({ type: 'phase', phase: 'comparando', total: matched.length });
+      let next = 0, checked = 0;
+      const worker = async () => {
+        while (!stopped && next < matched.length) {
+          const row = matched[next++];
+          // Paused on Mercado Libre is the truth: the table is brought in line with it.
+          if (!row.paused_at) { await registry.markPaused(user, row.property_id); result.marcadas++; }
+          const check = await checkAvailability(row.property_id);
+          await registry.markValidation(user, row.property_id, statusOf(check));
+          if (check.available === true) result.reactivables.push({ id: String(row.property_id), title: row.title });
+          else if (check.available === false) result.siguen_sin_plusval++;
+          else result.sin_comprobar.push({ id: String(row.property_id), title: row.title });
+          send({ type: 'progress', done: ++checked, total: matched.length, reactivables: result.reactivables.length });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(VALIDATE_CONCURRENCY, matched.length) }, worker));
+      if (stopped) result.detenido = true;
+      send({ type: 'done', result });
     });
   } catch (err) {
     console.error(err);
@@ -607,14 +693,22 @@ app.post('/api/inventory/sync/add', async (req, res) => {
   res.json({ added, skipped, invalid });
 });
 
-// Pause and delete only act on a property Plusval no longer lists, checked again right now.
-async function guardListingAction(user, propertyId, { needPaused }) {
+// Pause and delete only act on a property Plusval no longer lists, checked again right now. Reactivate is the
+// opposite: only a paused listing whose property Plusval lists again right now; an unknown result never touches it.
+async function guardListingAction(user, propertyId, { needPaused, needOnPlusval = false }) {
   const item = await registry.getItem(user, propertyId);
   if (!item) return { status: 404, error: 'Esa propiedad no está en tu inventario' };
   const code = mlCodeFromUrl(item.ml_url);
   if (!code) return { status: 422, error: 'No tengo el código del anuncio en Mercado Libre' };
   const check = await checkAvailability(item.property_id);
   await registry.markValidation(user, item.property_id, statusOf(check));
+  if (needOnPlusval) {
+    if (check.available !== true) {
+      return { status: 409, error: check.available === false ? 'La propiedad ya no está disponible en Plusval: no se reactiva el anuncio' : 'No se pudo comprobar en Plusval: no se toca el anuncio' };
+    }
+    if (!item.paused_at) return { status: 409, error: 'El anuncio no está pausado' };
+    return { item, code };
+  }
   if (check.available !== false) {
     return { status: 409, error: check.available === true ? 'La propiedad sigue disponible en Plusval: no se toca el anuncio' : 'No se pudo comprobar en Plusval: no se toca el anuncio' };
   }
@@ -643,6 +737,16 @@ app.post('/api/listings/delete', async (req, res) => {
   res.status(result.ok ? 200 : 502).json({ ok: result.ok, message: result.message });
 });
 
+app.post('/api/listings/reactivate', async (req, res) => {
+  const user = auth.currentUser(req);
+  const guard = await guardListingAction(user, String(req.body?.propertyId || ''), { needPaused: true, needOnPlusval: true });
+  if (guard.error) return res.status(guard.status).json({ error: guard.error });
+  await requireSession(user);
+  const result = await registry.exclusive(() => reactivateListing(guard.code, { port: chrome.portFor(user) }));
+  if (result.ok) await registry.markReactivated(user, guard.item.property_id);
+  res.status(result.ok ? 200 : 502).json({ ok: result.ok, message: result.message });
+});
+
 // "Pausar todas" and "Eliminar todas" act on every listing Plusval no longer lists: pause the active ones, delete the
 // paused ones. Each listing takes a while on Mercado Libre, so they run as background jobs: the page only starts one
 // and reads its progress, and can be closed meanwhile. Each listing goes through the same checks as the single
@@ -665,6 +769,17 @@ const BULK_ACTIONS = {
     run: (code, port) => deleteListing(code, { port }),
     record: (user, id) => registry.markClosed(user, id),
     done: 'eliminado'
+  },
+  // "Reactivar todas": the paused listings whose property is back on Plusval.
+  reactivate: {
+    eligible: row => row.plusval_status === 'available' && row.paused_at && !row.ml_closed_at,
+    none: 'No hay anuncios pausados que vuelvan a estar en Plusval',
+    busy: 'Ya se están reactivando anuncios',
+    needPaused: true,
+    needOnPlusval: true,
+    run: (code, port) => reactivateListing(code, { port }),
+    record: (user, id) => registry.markReactivated(user, id),
+    done: 'reactivado'
   }
 };
 const bulkJobs = new Map();
@@ -694,7 +809,7 @@ async function runBulk(user, action, ids, job) {
       const startedAt = Date.now();
       let outcome = spec.done, error = null;
       try {
-        const guard = await guardListingAction(user, id, { needPaused: spec.needPaused });
+        const guard = await guardListingAction(user, id, { needPaused: spec.needPaused, needOnPlusval: spec.needOnPlusval });
         if (guard.error) {
           job.failed.push({ id, error: guard.error });
           outcome = 'omitido'; error = guard.error;
@@ -706,6 +821,14 @@ async function runBulk(user, action, ids, job) {
             failsInARow = 0;
             // Mercado Libre no longer lists it: counted as done, and the log says it was already gone.
             if (result.alreadyGone) outcome = 'ya cerrado';
+            // Done as far as the click goes; Mercado Libre's panel had not caught up yet.
+            if (result.unconfirmed) { outcome = `${spec.done} sin confirmar`; error = result.message; }
+          } else if (result.notFound) {
+            // The panel answered "0 publicaciones" on a clean load: the listing is gone, so the row leaves the inventory.
+            await registry.markClosed(user, guard.item.property_id);
+            job.succeeded++;
+            failsInARow = 0;
+            outcome = 'ya cerrado'; error = result.message;
           } else {
             job.failed.push({ id, error: result.message });
             failsInARow++;
@@ -732,7 +855,7 @@ async function runBulk(user, action, ids, job) {
   }
 }
 
-for (const [action, route] of [['pause', 'pause-all'], ['delete', 'delete-all']]) {
+for (const [action, route] of [['pause', 'pause-all'], ['delete', 'delete-all'], ['reactivate', 'reactivate-all']]) {
   const spec = BULK_ACTIONS[action];
 
   app.get(`/api/listings/${route}`, (req, res) => {
@@ -782,18 +905,6 @@ app.get('/api/inventory', async (req, res) => {
   res.json({ user, items, count: items.length });
 });
 
-// Remote view of the server's Chrome (noVNC). The login middleware above already guards /remoto.
-const REMOTE_VIEW_URL = process.env.REMOTE_VIEW_URL || null;
-const remoteProxy = httpProxy.createProxyServer({ target: REMOTE_VIEW_URL || 'http://127.0.0.1:6080', ws: true });
-remoteProxy.on('error', (err, req, res) => {
-  if (res?.writeHead && !res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-  if (res?.end) res.end('Vista remota no disponible');
-});
-app.use('/remoto', (req, res) => {
-  if (!REMOTE_VIEW_URL) return res.status(404).send('Vista remota desactivada');
-  remoteProxy.web(req, res);
-});
-
 app.use(errorHandler);
 
 // Re-checks each published property on Plusval 30 days after publication (and every 30 days after that).
@@ -826,12 +937,8 @@ function start() {
   const server = app.listen(PORT, HOST, () => {
     console.log(`ML Publisher escuchando en ${HOST}:${PORT}`);
   });
-  // WebSocket upgrades bypass Express middleware, so check the session here.
-  server.on('upgrade', (req, socket, head) => {
-    if (!REMOTE_VIEW_URL || !req.url.startsWith('/remoto/') || !auth.currentUser(req)) return socket.destroy();
-    req.url = req.url.slice('/remoto'.length);
-    remoteProxy.ws(req, socket, head);
-  });
+  // The app serves no WebSocket: drop every upgrade request.
+  server.on('upgrade', (req, socket) => socket.destroy());
   return server;
 }
 

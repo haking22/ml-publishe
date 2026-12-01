@@ -2,7 +2,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
-const { connect } = require('./chrome');
+const { connect, newBackgroundPage, showWindow } = require('./chrome');
 const { readCrmImages } = require('./crm');
 const { buildTitle } = require('../backend/services/title');
 
@@ -237,7 +237,7 @@ async function pickLoose(page, trigger, wanted) {
     return false;
   }
   await dialog.getByText(pick, { exact: true }).first().click();
-  await page.waitForTimeout(600);
+  await settled(dialog, 600);
   trace('picked', trigger, pick);
   return pick;
 }
@@ -408,7 +408,7 @@ async function fillLocation(page, property, chosenAddress = null) {
     await input.fill('');
     await input.fill(query);
     try {
-      await options.first().waitFor({ timeout: 6000 });
+      await options.first().waitFor({ timeout: 4000 });
     } catch {
       continue;
     }
@@ -434,7 +434,11 @@ async function fillLocation(page, property, chosenAddress = null) {
     if (seen.length) err.choice = { field: 'dirección', wanted: target, options: [...new Set(seen)] };
     throw err;
   }
-  await page.waitForTimeout(1000);
+  await settled(page.locator('[role=listbox]').first(), 500);
+  await page.waitForFunction(() => {
+    const b = document.querySelector('#state-trigger');
+    return !b || !/^Escribe /i.test(b.innerText.trim());
+  }, null, { timeout: 1000 }).catch(() => {});
   await inspector?.(page, 'Ubicación');
 
   const target = LOCATION_FOR_CITY[city];
@@ -466,7 +470,7 @@ async function waitForPhotosUploaded(page, timeoutMs = 120000) {
     const now = await read();
     const done = now.enabled && now.busy === 0 && now.loaded > 0;
     steady = done && last && now.loaded === last.loaded ? steady + 1 : 0;
-    if (steady >= 3) {
+    if (steady >= 2) {
       trace('photos ready', JSON.stringify(now), `${((Date.now() - started) / 1000).toFixed(1)}s`);
       return now;
     }
@@ -575,7 +579,7 @@ async function fillOptionalSpecs(page, P, property) {
       if (await option.count()) await option.click();
       else if (await loose.count()) await loose.click();
       else await page.keyboard.press('Escape');
-      await page.waitForTimeout(200);
+      await settled(list, 400);
     } catch (err) {
       console.warn(`Campo opcional ${id} omitido: ${err.message.split('\n')[0]}`);
       await page.keyboard.press('Escape').catch(() => {});
@@ -650,7 +654,7 @@ async function fillAmenitySwitches(page, property) {
         if (!opened.has(group)) {
           await page.getByRole('button', { name: group, exact: true }).first().click();
           opened.add(group);
-          await page.waitForTimeout(500);
+          await yes.waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
         }
       }
       if (await yes.count()) await yes.click();
@@ -736,7 +740,7 @@ async function fillPriceAndContact(page, property, phone) {
   const listId = await trigger.getAttribute('aria-controls');
   const symbol = property.currency === 'USD' ? 'US$' : '$';
   await page.locator(`[id="${listId}"] [role=option]`).filter({ hasText: new RegExp(`^\\s*${symbol.replace('$', '\\$')}\\s*$`) }).click();
-  await page.waitForTimeout(250);
+  await settled(page.locator(`[id="${listId}"]`), 400);
   const price = page.locator('input[aria-label="Precio"]');
   await price.click();
   await price.fill(String(Math.round(property.price || 0)));
@@ -784,7 +788,7 @@ async function prewarmListing(port) {
   try {
     conn = await connect(port);
     if (warmListingPage(conn.context)) return;
-    await startNewListing(await conn.context.newPage());
+    await startNewListing(await newBackgroundPage(conn.browser, conn.context));
   } catch (err) {
     trace('prewarm failed', err.message.split('\n')[0]);
   } finally {
@@ -817,7 +821,7 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
   }
   if (!page) {
     try {
-      page = await context.newPage();
+      page = await newBackgroundPage(browser, context);
     } catch (err) {
       await browser.close();
       throw err;
@@ -858,7 +862,7 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     const resume = options.resume;
     if (resumed && pendingTasks(resume.stage, resume.task)) {
       lastChoice = null;
-      await page.bringToFront();
+      // The user decided in the app; Chrome stays where it is.
       stage(resume.stage);
       if (resume.chosenAddress && resume.stage === 'Ubicación') {
         // The user picked one of Mercado Libre's suggestions in the app: select it here and finish the location.
@@ -869,7 +873,6 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       }
       next = middle.indexOf(resume.stage) + 1;
     } else if (resumed && resume.stage === 'Publicando') {
-      await page.bringToFront();
       next = middle.length;
     } else {
       stage('Abriendo formulario');
@@ -890,7 +893,8 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
     await page.close().catch(() => {});
     return { published: true, steps, url: link };
   } catch (err) {
-    await page.bringToFront().catch(() => {});
+    // A failure is the one moment the user has to look at the form: only then does its window come forward.
+    await showWindow(page);
     // The click on Publicar can succeed even when the confirmation page loads late: count it as published, never retry it.
     if (currentStage === 'Publicando' && /congrats/.test(page.url())) {
       const link = await page.locator('a', { hasText: 'Ver publicación' }).first().getAttribute('href').catch(() => null);

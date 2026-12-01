@@ -20,6 +20,8 @@ process.env.DATABASE_URL = `postgresql://postgres:test@localhost:${PG_PORT}/mlpu
 process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET = SESSION_SECRET;
 process.env.CORS_ORIGINS = 'https://app.example.com, https://other.example.com/';
+// This suite signs in dozens of users from one address: the sign-in limits (tested in security.test.js) would answer 429.
+process.env.RATE_LIMITS = 'off';
 
 let pg, server, base;
 let auth, db, registry;
@@ -347,9 +349,23 @@ describe('Listing lifecycle', () => {
     assert.equal(row.plusval_status, null);
   });
 
-  test('pause and delete require login', async () => {
+  test('reactivating clears the pause and leaves the row in the inventory', async () => {
+    const u = await makeUser();
+    await publish(u, '9301');
+    await registry.markPaused(u.id, '9301');
+    assert.ok((await registry.getItem(u.id, '9301')).paused_at);
+    await registry.markReactivated(u.id, '9301');
+    const row = await registry.getItem(u.id, '9301');
+    assert.equal(row.paused_at, null);
+    assert.equal(row.ml_closed_at, null);
+    assert.equal((await registry.getUserInventory(u.id)).length, 1);
+  });
+
+  test('pause, delete and reactivate require login', async () => {
     assert.equal((await http('POST', '/api/listings/pause', { body: { propertyId: '1' } })).status, 401);
     assert.equal((await http('POST', '/api/listings/delete', { body: { propertyId: '1' } })).status, 401);
+    assert.equal((await http('POST', '/api/listings/reactivate', { body: { propertyId: '1' } })).status, 401);
+    assert.equal((await http('POST', '/api/listings/reactivate-all')).status, 401);
   });
 
   test('pause: unknown property is 404', async () => {

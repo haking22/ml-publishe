@@ -83,6 +83,11 @@ async function markPaused(userId, propertyId) {
   await db.query('UPDATE inventory SET paused_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND property_id = $2', [userId, String(propertyId)]);
 }
 
+// Reactivated on Mercado Libre: the listing is active again.
+async function markReactivated(userId, propertyId) {
+  await db.query('UPDATE inventory SET paused_at = NULL, updated_at = NOW() WHERE user_id = $1 AND property_id = $2', [userId, String(propertyId)]);
+}
+
 // Closing on Mercado Libre also removes it from the active inventory; republishing later restores it.
 async function markClosed(userId, propertyId) {
   await db.query(
@@ -125,6 +130,7 @@ module.exports = {
   getItem,
   markValidation,
   markPaused,
+  markReactivated,
   markClosed,
   exclusive,
   getUserInventory,

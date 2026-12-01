@@ -35,30 +35,12 @@ if (process.env.NODE_ENV !== 'production') {
   });
 }
 
-/**
- * Test database connection
- */
-async function testConnection() {
-  try {
-    const client = await pool.connect();
-    const result = await client.query('SELECT NOW()');
-    await client.release();
-    console.log('✓ Database connected:', result.rows[0]);
-    return true;
-  } catch (err) {
-    console.error('✗ Database connection failed:', err.message);
-    return false;
-  }
-}
-
 module.exports = {
   pool,
   // Query wrapper
   query: (text, params) => pool.query(text, params),
   // Get client for transactions
   connect: () => pool.connect(),
-  // Test connection
-  testConnection,
   // End pool (on shutdown)
   end: () => pool.end(),
 };

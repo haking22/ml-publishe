@@ -1,4 +1,5 @@
-const CACHE_NAME = 'ml-publisher-v2';
+// v3 replaces v2: activating it deletes the old cache, which also held copies of /api/ responses.
+const CACHE_NAME = 'ml-publisher-v3';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -27,25 +28,9 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
 
-  const url = new URL(event.request.url);
-  const isAPI = url.pathname.startsWith('/api/');
-
-  if (isAPI) {
-    event.respondWith(
-      fetch(event.request)
-        .then(response => {
-          if (response && response.status === 200) {
-            const cloned = response.clone();
-            caches.open(CACHE_NAME).then(cache => cache.put(event.request, cloned));
-          }
-          return response;
-        })
-        .catch(() => {
-          return caches.match(event.request);
-        })
-    );
-    return;
-  }
+  // The API is never cached nor answered from here: its responses carry the user's session, profile and inventory,
+  // and a copy kept in the browser would outlive the login. Not calling respondWith leaves the request to the network.
+  if (new URL(event.request.url).pathname.startsWith('/api/')) return;
 
   // Network first, so a new deploy reaches the user on the next load. The cache only answers when offline.
   event.respondWith(

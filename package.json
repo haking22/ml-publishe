@@ -8,7 +8,7 @@
     "dev": "node --watch-path=src src/backend/server.js",
     "start": "node src/backend/server.js",
     "migrate": "node scripts/db/migrate.js",
-    "test": "node --test --test-concurrency=1 tests/",
+    "test": "node --test --test-concurrency=1 \"tests/**/*.test.js\"",
     "set-user-password": "node scripts/db/set-user-password.js",
     "add-user": "node scripts/db/add-user.js",
     "publicar-lista": "node scripts/publish-list.js",

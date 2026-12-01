@@ -17,14 +17,4 @@ async function resolveErrors(userId, propertyId) {
   );
 }
 
-async function listOpenErrors(userId) {
-  const { rows } = await db.query(
-    `SELECT id, batch_id, property_id, stage, message, occurred_at
-     FROM publish_errors WHERE user_id = $1 AND status = 'abierto'
-     ORDER BY occurred_at`,
-    [userId]
-  );
-  return rows;
-}
-
-module.exports = { recordError, resolveErrors, listOpenErrors };
+module.exports = { recordError, resolveErrors };

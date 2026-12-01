@@ -23,7 +23,7 @@ async function startTestPg({ port = 54329 } = {}) {
     url,
     pool,
     async reset() {
-      await pool.query('TRUNCATE users, ml_accounts, inventory, publishing_jobs, legal_acceptance RESTART IDENTITY CASCADE');
+      await pool.query('TRUNCATE users, inventory RESTART IDENTITY CASCADE');
     },
     async stop() {
       await pool.end().catch(() => {});

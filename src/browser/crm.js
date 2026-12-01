@@ -1,4 +1,4 @@
-const { connect, isRunning, portFor } = require('./chrome');
+const { connect, isRunning, portFor, newBackgroundPage } = require('./chrome');
 
 const CRM_HOST = /^crm[\w-]*\.plusval\.com\.do$/;
 
@@ -62,7 +62,7 @@ async function listCrmPropertyIds(userId, listUrl, needed, exclude = new Set()) 
   const { browser, context } = await connect(port);
   // Reads the CRM list the user already has open, without reloading it; opens one only when none is open.
   const openList = context.pages().find(p => isCrmListUrl(p.url()));
-  const page = openList || await context.newPage();
+  const page = openList || await newBackgroundPage(browser, context);
   // The token the CRM itself sends is only kept in memory, to ask the API below; it is never logged.
   let auth = null;
   if (!openList) page.on('request', req => { if (!auth && req.url().startsWith(CRM_API)) auth = req.headers().authorization || null; });
@@ -143,7 +143,8 @@ function crmHostIn(context) {
 
 // Reads the photos of one property from its CRM "Imágenes" tab, in the Chrome the user is already signed in to.
 async function readCrmImages(context, id, host = crmHostIn(context)) {
-  const page = await context.newPage();
+  // Read in a window of its own (minimized), so publishing never opens a tab in front of the user.
+  const page = await newBackgroundPage(context.browser?.(), context);
   try {
     await page.goto(`https://${host}/propiedades/${id}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     // A membership reminder can cover the page; "Lo haré más tarde" only dismisses it. It is skipped quickly when absent.

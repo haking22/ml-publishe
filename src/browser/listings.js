@@ -1,4 +1,4 @@
-const { connect } = require('./chrome');
+const { connect, newBackgroundPage, showWindow } = require('./chrome');
 
 const LIST_URL = 'https://vendedores.mercadolibre.com.do/publicaciones/listado';
 // Mercado Libre redirects the list to /publicaciones and adds the search to the query, so the tab is recognised by this prefix.
@@ -55,7 +55,16 @@ async function openAndSelect(page, code, { fresh = false } = {}) {
       row = row.parentElement;
       if (row.querySelectorAll('input[type=checkbox]').length === 1 && row.innerText.length > 80) {
         // Guard against a wrong row: it must show this exact code.
-        return row.innerText.includes(`#${code}`) ? { id: row.querySelector('input[type=checkbox]').id, text: row.innerText.trim().replace(/\s+/g, ' ') } : null;
+        if (!row.innerText.includes(`#${code}`)) return null;
+        // The first cell holds the title and one checkbox; the "Pausada" badge is in a later column of the same row,
+        // so the text is taken from the widest ancestor that still holds only this listing's code.
+        let whole = row;
+        for (let k = 0; k < 8 && whole.parentElement && whole.parentElement !== document.body; k++) {
+          const codes = new Set([...whole.parentElement.querySelectorAll('a[href]')].map(x => (x.href.match(/MRD-?(\d{6,})/i) || [])[1]).filter(Boolean));
+          if (codes.size > 1) break;
+          whole = whole.parentElement;
+        }
+        return { id: row.querySelector('input[type=checkbox]').id, text: whole.innerText.trim().replace(/\s+/g, ' ') };
       }
     }
     return null;
@@ -78,19 +87,28 @@ async function readState(page, code) {
   if (/\bPausada\b/.test(found.rowText || '')) return { state: 'paused' };
   await page.getByRole('button', { name: 'Expandir detalles de la propiedad' }).first().click().catch(() => {});
   await page.waitForTimeout(1000);
-  const text = await page.evaluate(code => {
-    const t = document.body.innerText.replace(/\s+/g, ' ');
-    const i = t.indexOf(`#${code}`);
-    return t.slice(Math.max(0, i), i + 900);
-  }, code);
+  const text = found.box ? await found.box.evaluate((el, code) => {
+    let row = el;
+    for (let k = 0; k < 14 && row.parentElement; k++) {
+      row = row.parentElement;
+      if (row.innerText.includes(`#${code}`) && row.innerText.length > 80) break;
+    }
+    for (let k = 0; k < 8 && row.parentElement && row.parentElement !== document.body; k++) {
+      const codes = new Set([...row.parentElement.querySelectorAll('a[href]')].map(x => (x.href.match(/MRD-?(\d{6,})/i) || [])[1]).filter(Boolean));
+      if (codes.size > 1) break;
+      row = row.parentElement;
+    }
+    return row.innerText.replace(/\s+/g, ' ');
+  }, code) : '';
   // A paused listing shows "Pausada" and the action "Activar publicación" (older panels said "Reactivar").
   if (/\bPausada\b|(Re)?activar publicaci[oó]n/i.test(text)) return { state: 'paused' };
   if (/Pausar publicaci[oó]n/i.test(text)) return { state: 'active' };
   return { state: 'unknown' };
 }
 
+// `name` is a string matched exactly, or a RegExp when the panel has used more than one label for the same button.
 async function toolbarButton(page, name) {
-  const btn = page.getByRole('button', { name, exact: true }).first();
+  const btn = page.getByRole('button', name instanceof RegExp ? { name } : { name, exact: true }).first();
   await btn.waitFor({ timeout: 10000 });
   return btn;
 }
@@ -115,6 +133,9 @@ async function confirmDialog(page, pattern) {
 }
 
 const DONE = { pausar: 'pausado', eliminar: 'eliminado', reactivar: 'reactivado' };
+
+// Reads of the listing's state after a click, three seconds apart, before the action is judged.
+const VERIFY_RETRIES = 3;
 
 // Watches the listing's row on the current page, without reloading, until it shows the expected state.
 // Only "paused" and "active" can be read from the row text; any other expectation returns "unknown" at once.
@@ -156,7 +177,7 @@ async function acquireActionSession(port) {
   }
   if (!held) {
     const { browser, context } = await connect(port);
-    held = { browser, page: await context.newPage(), timer: null };
+    held = { browser, page: await newBackgroundPage(browser, context), timer: null };
     actionSessions.set(port, held);
   }
   clearTimeout(held.timer);
@@ -180,7 +201,7 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
   // The tab is kept for the next listing only when this one ended cleanly; anything odd closes it.
   let keep = false;
   try {
-    const found = await openAndSelect(page, code);
+    let found = await openAndSelect(page, code);
     if (found.error) {
       // Deleting something Mercado Libre says is not there: the goal is met, so it is not a failure.
       if (expect === 'gone' && found.notFound) {
@@ -189,7 +210,7 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
       }
       // A clean list that simply lacks the listing leaves the tab fine to reuse; a timeout or captcha does not.
       keep = Boolean(found.notFound);
-      return { ok: false, message: found.error };
+      return { ok: false, notFound: Boolean(found.notFound), message: found.error };
     }
     const before = found.rowText;
     // The row already says "Pausada": nothing to click, and the inventory can record it right away.
@@ -197,7 +218,20 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
       keep = true;
       return { ok: true, state: 'paused', message: `El anuncio ${code} ya estaba ${DONE[label]}.` };
     }
-    await found.box.check({ force: true });
+    // The row already says "Activa" and not "Pausada": it is live, nothing to reactivate.
+    if (expect === 'active' && /\bActiva\b/.test(before) && !/\bPausada\b/.test(before)) {
+      keep = true;
+      return { ok: true, state: 'active', message: `El anuncio ${code} ya estaba activo.` };
+    }
+    try {
+      await found.box.check({ force: true });
+    } catch (err) {
+      // The list can re-render right after the previous action and flip the checkbox back: load it again once.
+      if (!/did not change its state/.test(err.message)) throw err;
+      found = await openAndSelect(page, code, { fresh: true });
+      if (found.error) return { ok: false, message: found.error };
+      await found.box.check({ force: true });
+    }
     const button = await toolbarButton(page, buttonName);
     await waitUntilEnabled(button);
     // The toolbar acts on everything selected, so exactly one row must be: this one.
@@ -227,12 +261,27 @@ async function runAction({ code, port, dryRun, label, buttonName, confirmPattern
     // than reloading the list; only when it does not, reload and read again every few seconds before calling it a failure.
     let after = await waitForRowState(page, code, expect, 8000);
     if (after.state !== expect) after = await readState(page, code);
-    for (let attempt = 0; attempt < 10 && after.state !== expect; attempt++) {
+    for (let attempt = 0; attempt < VERIFY_RETRIES && after.state !== expect; attempt++) {
       await page.waitForTimeout(3000);
       after = await readState(page, code);
     }
     if (after.state !== expect) {
-      return { ok: false, message: `El clic se hizo, pero Mercado Libre muestra el anuncio ${code} como "${after.state}" y esperaba "${expect}". Revísalo en Chrome.` };
+      if (expect === 'gone') {
+        return { ok: false, message: `El clic se hizo, pero Mercado Libre muestra el anuncio ${code} como "${after.state}" y esperaba "${expect}". Revísalo en Chrome.` };
+      }
+      // Mercado Libre took the click and the confirmation, but its panel can show the old state (or lose the listing from
+      // the list) for minutes. Checked afterwards, nearly all of these turned out done, and waiting out the lag cost
+      // over a minute per listing and halted batches. So the action counts as done, flagged as unconfirmed.
+      keep = true;
+      return {
+        ok: true,
+        unconfirmed: true,
+        state: expect,
+        seen: after.state,
+        message: `Se envió ${label} el anuncio ${code}, pero Mercado Libre aún lo muestra como "${after.state}". Suele tardar unos minutos en reflejarse; confírmalo en Chrome si no cambia.`,
+        dialog: step.text || null,
+        before
+      };
     }
     keep = true;
     return { ok: true, state: after.state, message: `Listo: ${code} ${DONE[label]} en Mercado Libre.`, dialog: step.text || null, before };
@@ -249,31 +298,27 @@ const pauseListing = (code, { port, dryRun = false } = {}) =>
 const deleteListing = (code, { port, dryRun = false } = {}) =>
   runAction({ code, port, dryRun, label: 'eliminar', buttonName: 'Eliminar', confirmPattern: /eliminar|confirmar|continuar|sí/i, expect: 'gone' });
 
+// Newer panels label the action "Activar", older ones "Reactivar"; either is the same button.
 const reactivateListing = (code, { port, dryRun = false } = {}) =>
-  runAction({ code, port, dryRun, label: 'reactivar', buttonName: 'Reactivar', confirmPattern: /reactivar|confirmar|continuar|sí/i, expect: 'active' });
-
-// Reads the listing row text (title, code, and whatever status Mercado Libre shows there).
-async function readListingRow(code, { port } = {}) {
-  const { browser, context } = await connect(port);
-  const page = await context.newPage();
-  try {
-    const found = await openAndSelect(page, code);
-    return found.error ? { ok: false, message: found.error } : { ok: true, text: found.rowText };
-  } finally {
-    await page.close().catch(() => {});
-    await browser.close();
-  }
-}
+  runAction({ code, port, dryRun, label: 'reactivar', buttonName: /^(re)?activar$/i, confirmPattern: /activar|confirmar|continuar|sí/i, expect: 'active' });
 
 async function readListingState(code, { port } = {}) {
   const { browser, context } = await connect(port);
-  const page = await context.newPage();
+  const page = await newBackgroundPage(browser, context);
   try {
     return await readState(page, code);
   } finally {
     await page.close().catch(() => {});
     await browser.close();
   }
+}
+
+// Whether Mercado Libre still lists this code, active or paused. Read-only: it only searches the list.
+// 'absent' is said only after a clean load answered "0 publicaciones"; any other failure is 'unknown'.
+async function checkListingPresence(page, code) {
+  const found = await openAndSelect(page, code);
+  if (found.box) return 'present';
+  return found.notFound ? 'absent' : 'unknown';
 }
 
 const blockedError = message => Object.assign(new Error(message), { blocked: true });
@@ -294,7 +339,7 @@ async function isBlocked(page) {
 // until it is gone. Then the caller goes on by itself.
 async function waitForCaptchaCleared(page, { onCaptcha = () => {}, shouldStop = () => false, timeoutMs = CAPTCHA_WAIT_MS } = {}) {
   if (!(await isBlocked(page))) return false;
-  await page.bringToFront().catch(() => {});
+  await showWindow(page);
   onCaptcha({ state: 'pending', message: 'Mercado Libre pidió un captcha. Resuélvelo en la pestaña de Chrome que se abrió; continúo solo cuando lo detecte resuelto.' });
   const started = Date.now();
   while (await isBlocked(page)) {
@@ -317,7 +362,7 @@ async function gotoGuarded(page, url, options, handlers) {
 // One Chrome tab and connection reused for a whole run; closed with close().
 async function openListingSession(port) {
   const { browser, context } = await connect(port);
-  const page = await context.newPage();
+  const page = await newBackgroundPage(browser, context);
   return {
     page,
     close: async () => {
@@ -327,27 +372,42 @@ async function openListingSession(port) {
   };
 }
 
-// Reads every ACTIVE listing of the seller (code, title, clean url). Read-only: it only filters and pages the list.
-async function readActiveListings(session, { onPage = () => {}, onCaptcha, shouldStop = () => false } = {}) {
+// Whether a filter option in the "Filtrar y ordenar" panel is on; null when the panel does not say.
+const filterIsOn = option => option.evaluate(el => {
+  const holder = el.closest('label,[role=checkbox],[role=radio],[role=option],li') || el;
+  const aria = holder.getAttribute('aria-checked') ?? el.getAttribute('aria-checked');
+  if (aria === 'true' || aria === 'false') return aria === 'true';
+  const input = holder.querySelector('input[type=checkbox],input[type=radio]');
+  return input ? input.checked : null;
+}).catch(() => null);
+
+// Reads every listing of the seller in one state: 'active' (default) or 'paused' (code, title, clean url).
+// Read-only: it only filters and pages the list.
+async function readListingsByStatus(session, { status = 'active', onPage = () => {}, onCaptcha, shouldStop = () => false } = {}) {
   const { page } = session;
   const handlers = { onCaptcha, shouldStop };
   await gotoGuarded(page, LIST_URL, { waitUntil: 'domcontentloaded', timeout: 45000 }, handlers);
   await page.waitForFunction(() => /\b\d[\d.,]*\s+publicaciones?\b/.test(document.body.innerText), null, { timeout: 30000 });
   await page.waitForTimeout(1500);
 
-  // Filter to active listings only.
+  // Filter to the wanted state only.
   await page.getByText('Filtrar y ordenar').first().click();
-  // Click "Activas" only when it is not already on: clicking an option that is on would switch the filter off.
-  const activas = page.getByText('Activas', { exact: true }).first();
-  const activasOn = await activas.evaluate(el => {
-    const holder = el.closest('label,[role=checkbox],[role=radio],[role=option],li') || el;
-    const aria = holder.getAttribute('aria-checked') ?? el.getAttribute('aria-checked');
-    if (aria === 'true' || aria === 'false') return aria === 'true';
-    const input = holder.querySelector('input[type=checkbox],input[type=radio]');
-    return input ? input.checked : null;
-  }).catch(() => null);
-  if (activasOn === null) throw new Error('No pude leer si el filtro "Activas" está marcado. No sigo para no comparar publicaciones pausadas.');
-  if (!activasOn) await activas.click();
+  // An option is clicked only when it is not already in the wanted position: clicking one that is on would switch it off.
+  const setOption = async (option, want, name) => {
+    const on = await filterIsOn(option);
+    if (on === null) throw new Error(`No pude leer si el filtro "${name}" está marcado. No sigo para no mezclar publicaciones de otro estado.`);
+    if (on !== want) await option.click();
+  };
+  // The tabs at the top of the page ("Todas / Activas ...") use the same words, so only checkboxes of the filter panel count.
+  const filterOption = pattern => page.locator('label:has(input[type=checkbox])').filter({ hasText: pattern }).first();
+  const activas = filterOption(/^\s*Activas\s*$/);
+  if (status === 'paused') {
+    // Mercado Libre has called this filter "Pausadas" and "Inactivas"; the active filter must be off so they do not mix.
+    await setOption(filterOption(/^\s*(Pausadas|Inactivas)\s*$/), true, 'Pausadas');
+    await setOption(activas, false, 'Activas');
+  } else {
+    await setOption(activas, true, 'Activas');
+  }
   // The apply button is "Filtrar" (with an invisible character); "Filtrar y ordenar" is the one that opens the panel.
   await page.getByRole('button', { name: /^Filtrar​?$/ }).click();
   await page.waitForTimeout(2500);
@@ -365,7 +425,15 @@ async function readActiveListings(session, { onPage = () => {}, onCaptcha, shoul
       }
       const lines = row.innerText.split('\n').map(s => s.trim()).filter(Boolean);
       const title = lines.find(l => l !== 'Seleccionar publicación' && !l.startsWith('#')) || '';
-      out.set(m[1], { code: m[1], title, url: a.href.split('?')[0] });
+      // The cell above holds the title and one checkbox; the "Pausada" badge sits in a later column of the same row
+      // (whose switch is a second checkbox). Climb while the ancestor still holds only this listing's code.
+      let whole = row;
+      for (let i = 0; i < 8 && whole.parentElement && whole.parentElement !== document.body; i++) {
+        const codes = new Set([...whole.parentElement.querySelectorAll('a[href]')].map(x => (x.href.match(/MRD-?(\d{6,})/i) || [])[1]).filter(Boolean));
+        if (codes.size > 1) break;
+        whole = whole.parentElement;
+      }
+      out.set(m[1], { code: m[1], title, url: a.href.split('?')[0], paused: /\bPausada\b/.test(whole.innerText) });
     }
     return [...out.values()];
   });
@@ -375,7 +443,8 @@ async function readActiveListings(session, { onPage = () => {}, onCaptcha, shoul
     if (shouldStop()) break;
     await waitForCaptchaCleared(page, handlers);
     const rows = await readRows();
-    for (const r of rows) all.set(r.code, r);
+    // A paused read keeps only rows that say "Pausada", so a filter that did not apply never marks active ones.
+    for (const r of rows) if (status !== 'paused' || r.paused) all.set(r.code, r);
     onPage({ page: pageNumber, found: all.size });
     const next = page.getByRole('link', { name: 'Siguiente' }).first();
     if (!(await next.count()) || (await next.getAttribute('aria-disabled')) === 'true') break;
@@ -390,6 +459,9 @@ async function readActiveListings(session, { onPage = () => {}, onCaptcha, shoul
   return { listings: [...all.values()], totalText };
 }
 
+const readActiveListings = (session, options = {}) => readListingsByStatus(session, { ...options, status: 'active' });
+const readPausedListings = (session, options = {}) => readListingsByStatus(session, { ...options, status: 'paused' });
+
 // Reads the public page of one listing in the user's Chrome (a plain request lands on a verification page).
 async function readListingDescription(session, listing, { onCaptcha, shouldStop } = {}) {
   const { page } = session;
@@ -398,4 +470,4 @@ async function readListingDescription(session, listing, { onCaptcha, shouldStop 
   return page.evaluate(() => document.body.innerText);
 }
 
-module.exports = { mlCodeFromUrl, pauseListing, deleteListing, reactivateListing, readListingRow, readListingState, readActiveListings, readListingDescription, openListingSession, waitForCaptchaCleared };
+module.exports = { mlCodeFromUrl, pauseListing, deleteListing, reactivateListing, readListingState, readActiveListings, readPausedListings, readListingDescription, openListingSession, waitForCaptchaCleared, checkListingPresence };

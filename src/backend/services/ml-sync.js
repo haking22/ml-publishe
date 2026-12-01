@@ -1,5 +1,6 @@
 // Compares the user's active Mercado Libre listings with the inventory and finds the ones missing from it.
-// Mercado Libre is only read. The inventory only ever gets new rows: existing ones are never touched.
+// Mercado Libre is only read. The inventory gets new rows, and rows whose listing Mercado Libre no longer shows are
+// removed (see findGoneFromMercadoLibre); the rest are never touched.
 // Every outside dependency is injected, so the logic runs against fakes in tests.
 
 const ML_CODE = /MRD-?(\d{6,})/i;
@@ -96,4 +97,29 @@ function summaryCounts(r) {
   };
 }
 
-module.exports = { syncInventory, plusvalIdFrom, mlCodeOf };
+// Inventory rows whose listing Mercado Libre no longer shows (neither active nor paused). The active list alone is not
+// enough: a paused listing is in the inventory but not in it, so every row missing from the active list is checked
+// one by one with checkPresence. Only a confirmed 'absent' goes to quitar; an unknown answer keeps the row.
+async function findGoneFromMercadoLibre({ inventoryRows, activeCodes, checkPresence, shouldStop = () => false }) {
+  const result = { quitar: [], presentes: 0, sin_comprobar: [], detenido: false };
+  const withCode = inventoryRows
+    .filter(row => !row.deleted_at)
+    .map(row => ({ row, code: mlCodeOf(row.ml_url) || mlCodeOf(row.ml_item_id) }))
+    .filter(({ code }) => code);
+  for (const { row, code } of withCode) {
+    if (shouldStop()) { result.detenido = true; break; }
+    if (activeCodes.has(code)) { result.presentes++; continue; }
+    try {
+      const presence = await checkPresence(code);
+      if (presence === 'absent') result.quitar.push({ property_id: row.property_id, code });
+      else if (presence === 'present') result.presentes++;
+      else result.sin_comprobar.push({ code, motivo: 'No se pudo comprobar en Mercado Libre' });
+    } catch (err) {
+      if (err.blocked || err.stopped) throw err;
+      result.sin_comprobar.push({ code, motivo: err.message });
+    }
+  }
+  return result;
+}
+
+module.exports = { syncInventory, findGoneFromMercadoLibre, plusvalIdFrom, mlCodeOf };

@@ -730,33 +730,6 @@ section[hidden] {
   border-color: var(--mar);
 }
 
-.batch-textarea-actions {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 16px;
-}
-
-.batch-textarea-actions button {
-  flex: 1;
-  min-height: 44px;
-  padding: 8px 12px;
-  font-size: 14px;
-  border-radius: 10px;
-  border: 1.5px solid var(--linea);
-  background: var(--papel);
-  cursor: pointer;
-  transition: transform 160ms var(--ease-out), border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
-}
-
-.batch-textarea-actions button:active {
-  transform: scale(0.97);
-}
-
-.batch-textarea-actions button:hover {
-  border-color: var(--mar);
-  background: var(--mar-light);
-}
-
 .batch .hint {
   margin: 6px 0 16px;
   color: var(--caoba-suave);
@@ -790,10 +763,6 @@ section[hidden] {
   outline: 3px solid var(--mar);
   outline-offset: 2px;
   border-color: var(--mar);
-}
-
-.batch-result {
-  position: relative;
 }
 
 @media (max-width: 640px) {

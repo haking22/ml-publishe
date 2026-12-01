@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const db = require('./db');
+const { securityLog } = require('./security');
 
 const COOKIE = 'mlp_session';
 const SESSION_HOURS = 12;
@@ -70,6 +71,8 @@ function sessionCookie(req, value, maxAgeSeconds) {
 const currentUser = req => readToken(getCookie(req, COOKIE));
 
 const fails = new Map();
+// A password typed into the username box must not end up in the log: only well-formed usernames are written.
+const shownUser = key => (/^[a-z0-9_.-]{3,30}$/.test(key) ? key : '(formato inválido)');
 // Forget lockouts that already ended, so made-up usernames cannot grow the map forever.
 function pruneFails() {
   if (fails.size < 1000) return;
@@ -84,6 +87,7 @@ async function login(req, username, password) {
 
   if (entry && entry.count >= MAX_FAILS && entry.until > Date.now()) {
     const minutes = Math.ceil((entry.until - Date.now()) / 60000);
+    securityLog('login_locked', req, { user: shownUser(key) });
     return { ok: false, status: 429, error: `Demasiados intentos. Espera ${minutes} min y vuelve a intentar.` };
   }
 
@@ -96,6 +100,7 @@ async function login(req, username, password) {
     if (!valid) {
       const next = { count: (entry && entry.until > Date.now() ? entry.count : 0) + 1, until: Date.now() + LOCK_MINUTES * 60000 };
       fails.set(key, next);
+      securityLog('login_failed', req, { user: shownUser(key), attempts: next.count });
       return { ok: false, status: 401, error: 'Usuario o contraseña incorrectos' };
     }
 

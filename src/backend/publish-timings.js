@@ -25,4 +25,4 @@ async function recordTimings({ userId, batchId, propertyId, marks, result, end =
   }
 }
 
-module.exports = { recordTimings, stageDurations, TIMINGS_FILE: FILE };
+module.exports = { recordTimings };
