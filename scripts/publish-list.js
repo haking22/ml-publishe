@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 require('dotenv').config({ quiet: true, path: path.join(__dirname, '..', '.env') });
-const { publishProperty } = require('../src/browser/publisher');
+const { publishProperty, prewarmListing, downloadPhotos } = require('../src/browser/publisher');
 const { scrapeProperty, extractPropertyId } = require('../src/backend/services/scraper');
 const registry = require('../src/backend/registry');
 const auth = require('../src/backend/auth');
@@ -43,13 +43,33 @@ async function withRetry(fn, tries = 3) {
   }
 }
 
+// Reads the next listing from Plusval, and downloads its photos, while the current one is being published,
+// so each publication starts without waiting on either (the app's batches do the same).
+const scraped = new Map();
+const fetchProperty = id => withRetry(() => scrapeProperty(`https://plusval.com.do/propiedad/${id}`));
+function prefetch(id) {
+  if (!id || scraped.has(id)) return;
+  const p = fetchProperty(id).then(property => ({
+    ...property,
+    prefetchedPhotos: property.images?.length ? downloadPhotos(property.images).catch(() => []) : null
+  }));
+  p.catch(() => {}); // a failed read is retried when its turn comes
+  scraped.set(id, p);
+}
+function takeProperty(id) {
+  const p = scraped.get(id);
+  scraped.delete(id);
+  return p ? p.catch(() => fetchProperty(id)) : fetchProperty(id);
+}
+
 async function main() {
   if (!listFile) throw new Error('Indica el archivo de la lista: npm run publicar-lista -- lista.txt');
   const profile = await auth.getUserProfile(USER_ID);
   let fails = 0;
 
-  for (const link of readList()) {
-    const id = extractPropertyId(link);
+  const links = readList();
+  for (let i = 0; i < links.length; i++) {
+    const id = extractPropertyId(links[i]);
     // registry throws on database errors, so an unknown state never looks like "not published".
     if (await registry.isPublishedByUser(id, USER_ID)) {
       dropFromList(id);
@@ -59,8 +79,14 @@ async function main() {
     if (DRY_RUN) { console.log(id, 'pendiente (dry-run, no publica)'); continue; }
 
     try {
-      const property = await withRetry(() => scrapeProperty(`https://plusval.com.do/propiedad/${id}`));
-      const result = await publishProperty(property, () => {}, profile, PORT);
+      const property = await takeProperty(id);
+      prefetch(links[i + 1] && extractPropertyId(links[i + 1]));
+      // Open the next form in Mercado Libre once this one reaches Ubicación, as the app's batches do.
+      let warming = false;
+      const onProgress = progress => {
+        if (!warming && links[i + 1] && progress.stage === 'Ubicación') { warming = true; prewarmListing(PORT); }
+      };
+      const result = await publishProperty(property, onProgress, profile, PORT);
       if (result.captcha) {
         console.log(id, 'CAPTCHA: Mercado Libre pidió verificación. Detenido; resuélvelo en Chrome y relanza.');
         break;

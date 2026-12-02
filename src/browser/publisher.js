@@ -2,7 +2,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
-const { connect, newBackgroundPage, showWindow } = require('./chrome');
+const { connect, newBackgroundPage, showWindow, blockTrackers } = require('./chrome');
 const { readCrmImages } = require('./crm');
 const { buildTitle } = require('../backend/services/title');
 
@@ -65,7 +65,7 @@ let inspector = null;
 const MAX_TOTAL_PHOTO_BYTES = 45 * 1024 * 1024;
 // Mercado Libre shows listing photos at this size or smaller; bigger files only cost upload bandwidth.
 const MAX_PHOTO_SIDE = 1280;
-const PHOTO_QUALITY = 80;
+const PHOTO_QUALITY = 75;
 
 // Returns a smaller JPEG, or the original bytes when the file is not a readable image.
 async function compressPhoto(bytes) {
@@ -177,8 +177,7 @@ async function pickFromDialog(page, trigger, text) {
     return true;
   }
   if (await search.count()) await search.fill('');
-  await page.waitForTimeout(400);
-  const options = (await dialog.innerText()).split('\n').map(s => s.trim()).filter(s => s && s !== 'Buscar' && s !== 'No hay resultados');
+  const options = await settledOptions(dialog);
   if (options.length === 1) {
     await dialog.getByText(options[0], { exact: true }).first().click();
     await settled(dialog, 600);
@@ -207,6 +206,18 @@ async function readDialogOptions(dialog) {
   return (await dialog.innerText()).split('\n').map(s => s.trim()).filter(s => s && s !== 'Buscar' && s !== 'No hay resultados');
 }
 
+// Reads a dialog's options once the list stops changing after typing (up to 400 ms, the fixed pause it replaces).
+async function settledOptions(dialog, max = 400) {
+  let last = null;
+  for (let waited = 0; waited < max; waited += 100) {
+    await dialog.page().waitForTimeout(100);
+    const now = await readDialogOptions(dialog);
+    if (last && now.join('\n') === last.join('\n')) return now;
+    last = now;
+  }
+  return last || readDialogOptions(dialog);
+}
+
 // Like pickFromDialog, but the wanted text only has to name the option (Plusval says "Santiago", Mercado Libre lists "Santiago de los Caballeros").
 async function pickLoose(page, trigger, wanted) {
   const btn = page.locator(trigger);
@@ -221,13 +232,11 @@ async function pickLoose(page, trigger, wanted) {
   await dialog.waitFor();
   const search = dialog.locator('input').first();
   if (await search.count()) await search.fill(wanted);
-  await page.waitForTimeout(400);
-  let options = await readDialogOptions(dialog);
+  let options = await settledOptions(dialog);
   let pick = chooseOption(options, wanted);
   if (!pick && await search.count()) {
     await search.fill('');
-    await page.waitForTimeout(400);
-    options = await readDialogOptions(dialog);
+    options = await settledOptions(dialog);
     pick = chooseOption(options, wanted);
   }
   if (!pick) {
@@ -244,7 +253,8 @@ async function pickLoose(page, trigger, wanted) {
 
 // When the address does not give Mercado Libre the city or neighborhood, it asks for them in a "Necesitamos un dato más" dialog.
 async function fillMissingLocation(page, property) {
-  const { sector, city } = property.location;
+  const { city } = property.location;
+  const sector = mlSector(property.location.sector);
   const isEmpty = async trigger => {
     const btn = page.locator(trigger);
     return (await btn.count()) > 0 && await btn.isVisible().catch(() => false) && /^Escribe /i.test((await btn.innerText()).trim());
@@ -388,9 +398,21 @@ async function showExactAddress(page) {
   }
 }
 
+// Plusval and Mercado Libre name some sectors differently: search Mercado Libre's spelling.
+const SECTOR_ALIASES = new Map([['arroyo hondo viejo', 'Viejo Arroyo Hondo']]);
+function mlSector(sector) {
+  if (!sector) return sector;
+  const key = normalizeText(sector);
+  for (const [from, to] of SECTOR_ALIASES) {
+    if (key.includes(from)) return String(sector).replace(new RegExp(from.replace(/ /g, '\\s+'), 'i'), to);
+  }
+  return sector;
+}
+
 // `chosenAddress` is a suggestion the user picked in the app after none matched: select exactly that one.
 async function fillLocation(page, property, chosenAddress = null) {
-  const { sector, city } = property.location;
+  const { city } = property.location;
+  const sector = mlSector(property.location.sector);
   const input = page.getByPlaceholder(ADDRESS_PLACEHOLDER);
   const options = page.locator('[role=listbox] li, [role=listbox] [role=option]');
   let suggestion = null;
@@ -541,6 +563,10 @@ function deriveOptionalSpecs(property) {
     return { numbers, choices };
   }
 
+  // Fincas also require the access road; without it Características never lets the form continue.
+  if (property.propertyType === 'Finca') {
+    choices.LAND_ACCESS = deriveLandAccess([property.title, property.description].join(' ')) || 'Asfalto';
+  }
   if (property.propertyType === 'Apartamento') choices.APARTMENT_PROPERTY_SUBTYPE = 'Departamento';
   if (property.propertyType === 'Penthouse' || /\bpenthouse\b/.test(title)) choices.APARTMENT_PROPERTY_SUBTYPE = 'Penthhouse'; // Mercado Libre spells it this way
   if (/\bloft\b/.test(title)) choices.APARTMENT_PROPERTY_SUBTYPE = 'Loft';
@@ -652,12 +678,13 @@ async function fillAmenitySwitches(page, property) {
       const yes = page.locator(`label[for="${id}_yes"]`);
       if (!(await yes.count()) || !(await yes.isVisible())) {
         if (!opened.has(group)) {
-          await page.getByRole('button', { name: group, exact: true }).first().click();
+          await page.getByRole('button', { name: group, exact: true }).first().click({ timeout: 3000 });
           opened.add(group);
           await yes.waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
         }
       }
-      if (await yes.count()) await yes.click();
+      // An optional switch Mercado Libre shows but keeps unclickable (seen on Edificio) is skipped in 3 s, not the default 30.
+      if (await yes.count()) await yes.click({ timeout: 3000 });
     } catch (err) {
       console.warn(`Característica ${id} omitida: ${err.message.split('\n')[0]}`);
     }
@@ -788,7 +815,9 @@ async function prewarmListing(port) {
   try {
     conn = await connect(port);
     if (warmListingPage(conn.context)) return;
-    await startNewListing(await newBackgroundPage(conn.browser, conn.context));
+    const page = await newBackgroundPage(conn.browser, conn.context);
+    await blockTrackers(page);
+    await startNewListing(page);
   } catch (err) {
     trace('prewarm failed', err.message.split('\n')[0]);
   } finally {
@@ -827,6 +856,7 @@ async function publishProperty(property, onProgress = () => {}, userProfile = {}
       throw err;
     }
   }
+  await blockTrackers(page);
   const steps = [];
   let currentStage = 'Abriendo formulario';
   const stage = name => {

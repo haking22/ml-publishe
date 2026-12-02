@@ -24,4 +24,9 @@ describe('Solares', () => {
     assert.equal(specs.choices.LAND_ACCESS, 'Asfalto');
     assert.equal(specs.numbers.TOTAL_AREA, 0.0753);
   });
+
+  test('a finca also gets an access road, Asfalto by default', () => {
+    assert.equal(deriveOptionalSpecs({ propertyType: 'Finca', title: 'Finca en Pedro Brand', description: '' }).choices.LAND_ACCESS, 'Asfalto');
+    assert.equal(deriveOptionalSpecs({ propertyType: 'Finca', title: 'Finca', description: 'camino de tierra' }).choices.LAND_ACCESS, 'Tierra');
+  });
 });

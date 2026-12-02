@@ -216,4 +216,19 @@ async function clearMercadoLibreCookies(port = PORT) {
   }
 }
 
-module.exports = { newBackgroundPage, showWindow, ensureOpenTab, openChrome, connect, isRunning, isLoggedIn, sessionState, sessionFromProbe, checkSession,clearMercadoLibreCookies, launchArgs, portFor, profileFor };
+// Telemetry and session-recording scripts the listing form loads but never needs. Chrome drops them itself
+// (no round trip through Playwright), and only while this connection lives. Maps and Mercado Libre's own
+// API and static files are never blocked: the form needs them.
+const BLOCKED_TRACKERS = ['*hotjar.com*', '*o11y-proxy-otel-frontend.meli.com*', '*events.mercadolibre.com/*'];
+
+async function blockTrackers(page) {
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_TRACKERS });
+  } catch {
+    // Blocking only saves time; a page that refuses it publishes the same.
+  }
+}
+
+module.exports = { blockTrackers, BLOCKED_TRACKERS, newBackgroundPage, showWindow, ensureOpenTab, openChrome, connect, isRunning, isLoggedIn, sessionState, sessionFromProbe, checkSession,clearMercadoLibreCookies, launchArgs, portFor, profileFor };
