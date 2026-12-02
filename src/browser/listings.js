@@ -438,25 +438,43 @@ async function readListingsByStatus(session, { status = 'active', onPage = () =>
     return [...out.values()];
   });
 
+  // The panel says how many listings the filter holds ("1,732 publicaciones"). The page limit follows that total,
+  // so a big account is read to the end instead of stopping at a fixed count; without a total, a generous cap.
+  const total = parseListingTotal(totalText);
+  let maxPages = MAX_LIST_PAGES;
+  let reachedEnd = false;
   const all = new Map();
-  for (let pageNumber = 1; pageNumber <= 60; pageNumber++) {
+  for (let pageNumber = 1; pageNumber <= maxPages; pageNumber++) {
     if (shouldStop()) break;
     await waitForCaptchaCleared(page, handlers);
     const rows = await readRows();
+    if (pageNumber === 1 && total && rows.length) maxPages = Math.min(MAX_LIST_PAGES, Math.ceil(total / rows.length) + 3);
     // A paused read keeps only rows that say "Pausada", so a filter that did not apply never marks active ones.
     for (const r of rows) if (status !== 'paused' || r.paused) all.set(r.code, r);
     onPage({ page: pageNumber, found: all.size });
     const next = page.getByRole('link', { name: 'Siguiente' }).first();
-    if (!(await next.count()) || (await next.getAttribute('aria-disabled')) === 'true') break;
+    if (!(await next.count()) || (await next.getAttribute('aria-disabled')) === 'true') { reachedEnd = true; break; }
     const firstCode = rows[0]?.code;
     await next.click();
     await page.waitForFunction(code => {
       const a = [...document.querySelectorAll('a[href]')].find(x => /MRD-?\d{6,}/i.test(x.href) && !x.id.includes('nav'));
       return a && !a.href.includes(code);
     }, firstCode, { timeout: 20000 }).catch(() => {});
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(250);
   }
-  return { listings: [...all.values()], totalText };
+  // Complete when the read got to the last page. The count is not the test: the panel's total can differ by one
+  // from the rows it shows (1,731 rows under "1,732 publicaciones" on a real account).
+  const complete = reachedEnd && !shouldStop();
+  return { listings: [...all.values()], totalText, total, complete };
+}
+
+// Upper bound for one read (30 rows a page: 9,000 listings), only a guard against an endless "Siguiente".
+const MAX_LIST_PAGES = 300;
+
+// "1,732 publicaciones" or "1.732 publicaciones" -> 1732.
+function parseListingTotal(text) {
+  const match = String(text || '').match(/(\d[\d.,]*)\s+publicaciones?/i);
+  return match ? Number(match[1].replace(/[.,]/g, '')) : null;
 }
 
 const readActiveListings = (session, options = {}) => readListingsByStatus(session, { ...options, status: 'active' });
@@ -466,8 +484,9 @@ const readPausedListings = (session, options = {}) => readListingsByStatus(sessi
 async function readListingDescription(session, listing, { onCaptcha, shouldStop } = {}) {
   const { page } = session;
   await gotoGuarded(page, listing.url, { waitUntil: 'domcontentloaded', timeout: 45000 }, { onCaptcha, shouldStop });
-  await page.waitForTimeout(1200);
+  // The description (with its "ID: <Plusval id>") renders after the page loads: wait for it, not a fixed 1.2 s.
+  await page.waitForFunction(() => /\bID:\s*\d{3,}/.test(document.body?.innerText || ''), null, { timeout: 3000 }).catch(() => {});
   return page.evaluate(() => document.body.innerText);
 }
 
-module.exports = { mlCodeFromUrl, pauseListing, deleteListing, reactivateListing, readListingState, readActiveListings, readPausedListings, readListingDescription, openListingSession, waitForCaptchaCleared, checkListingPresence };
+module.exports = { parseListingTotal, mlCodeFromUrl, pauseListing, deleteListing, reactivateListing, readListingState, readActiveListings, readPausedListings, readListingDescription, openListingSession, waitForCaptchaCleared, checkListingPresence };

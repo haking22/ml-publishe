@@ -884,6 +884,7 @@ $('#syncMl').addEventListener('click', async () => {
     await streamFrom('/api/inventory/sync', {}, evt => {
       if (evt.type === 'start') syncId = evt.batchId;
       else if (evt.type === 'phase') label.textContent = evt.phase === 'leyendo' ? 'Leyendo tus anuncios activos en Mercado Libre…'
+        : evt.phase === 'pausadas' ? 'Leyendo tus anuncios pausados en Mercado Libre…'
         : evt.phase === 'quitando' ? `Comprobando en Mercado Libre las ${evt.total} propiedades del inventario que no están activas…`
         : `Comparando ${evt.total} anuncios con tu inventario…`;
       else if (evt.type === 'page') label.textContent = `Leyendo tus anuncios activos… página ${evt.page} (${evt.found} anuncios)`;
@@ -956,13 +957,15 @@ function renderSyncResult(out, r) {
     `Anuncios activos leídos: ${r.leidos ?? 0}`,
     `Ya estaban en tu inventario: ${r.ya_en_inventario ?? 0}`,
     `Faltan en tu inventario y siguen en Plusval: ${r.por_agregar?.length ?? 0}`,
-    `Quitadas del inventario (ya no están en Mercado Libre): ${r.quitadas?.length ?? 0}`
+    `Quitadas del inventario (ya no están en Mercado Libre): ${r.quitadas?.length ?? 0}`,
+    `Publicadas más de una vez: ${r.ya_existe_por_id?.length ?? 0}`
   ];
   const parts = [
     el('p', { className: 'note', textContent: r.detenido ? 'Detenida antes de terminar. Resultado parcial, no se agregó nada.' : lines.join(' · ') }),
+    r.incompleto ? message('warn', `Mercado Libre dice que tienes ${r.incompleto.total} anuncios activos, pero solo se leyeron ${r.incompleto.leidos}. Vuelve a sincronizar para leerlos todos.`) : null,
     unavailableList(r.no_disponibles),
     list('Sin ID de Plusval en la descripción', r.sin_id, c => `Anuncio MRD-${c}`),
-    list('Su ID de Plusval ya tiene fila en el inventario', r.ya_existe_por_id, i => `Propiedad ${i.id} (anuncio MRD-${i.code})`),
+    list('Publicadas más de una vez (su ID de Plusval ya tiene otro anuncio en el inventario)', r.ya_existe_por_id, i => `Propiedad ${i.id} (anuncio MRD-${i.code})`),
     list('No se pudieron leer', r.errores, i => `MRD-${i.code}: ${i.motivo}`),
     list('No se pudo comprobar en Mercado Libre (siguen en el inventario)', r.sin_comprobar_ml, i => `MRD-${i.code}: ${i.motivo}`)
   ];

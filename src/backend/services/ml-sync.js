@@ -16,8 +16,11 @@ function plusvalIdFrom(text) {
   return all.length ? all[all.length - 1][1] : null;
 }
 
+// cachedIds: Mercado Libre code -> Plusval id read on an earlier sync; those listings are not opened again.
+// rememberId stores each id read now, so the next sync skips it too.
 async function syncInventory({
   listings, inventoryRows, fetchDescription, checkAvailability, insertIfMissing,
+  cachedIds = new Map(), rememberId = async () => {},
   apply = false, onProgress = () => {}, shouldStop = () => false
 }) {
   if (!listings.length) throw new Error('Mercado Libre devolvió 0 anuncios: puede ser un fallo de lectura, no se cambia nada.');
@@ -41,7 +44,12 @@ async function syncInventory({
       if (knownCodes.has(item.code)) {
         result.ya_en_inventario++;
       } else {
-        const id = plusvalIdFrom(await fetchDescription(item));
+        let id = cachedIds.get(item.code) || null;
+        if (!id) {
+          id = plusvalIdFrom(await fetchDescription(item));
+          // Losing the cache only costs a page read next time; it never stops the sync.
+          if (id) await Promise.resolve(rememberId(item.code, id)).catch(() => {});
+        }
         if (!id) {
           result.sin_id.push(item.code);
         } else if (knownIds.has(id)) {
@@ -93,7 +101,8 @@ function isClosedBrowserError(err) {
 function summaryCounts(r) {
   return {
     ya_en_inventario: r.ya_en_inventario, por_agregar: r.por_agregar.length,
-    no_disponibles: r.no_disponibles.length, sin_id: r.sin_id.length, errores: r.errores.length
+    no_disponibles: r.no_disponibles.length, sin_id: r.sin_id.length, errores: r.errores.length,
+    duplicados: r.ya_existe_por_id.length
   };
 }
 

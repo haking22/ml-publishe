@@ -561,20 +561,35 @@ app.post('/api/inventory/sync', async (req, res) => {
         const shouldStop = () => stopped;
         const onCaptcha = e => send({ type: 'captcha', ...e });
         send({ type: 'phase', phase: 'leyendo' });
-        const { listings } = await readActiveListings(session, { onPage: e => send({ type: 'page', ...e }), onCaptcha, shouldStop });
+        const { listings, total, complete } = await readActiveListings(session, { onPage: e => send({ type: 'page', ...e }), onCaptcha, shouldStop });
         if (stopped) { send({ type: 'done', result: { detenido: true, leidos: listings.length } }); return; }
         const inventoryRows = await registry.getInventoryForSync(user);
+        // Plusval ids read on earlier syncs: those listings are not opened again (fewer page loads, fewer captchas).
+        const cachedIds = await registry.getListingIds(user).catch(() => new Map());
         send({ type: 'phase', phase: 'comparando', total: listings.length });
         const result = await syncInventory({
-          listings, inventoryRows, apply: false, shouldStop,
+          listings, inventoryRows, apply: false, shouldStop, cachedIds,
+          rememberId: (code, id) => registry.rememberListingId(user, code, id),
           fetchDescription: l => readListingDescription(session, l, { onCaptcha, shouldStop }),
           checkAvailability,
           insertIfMissing: async () => false,
           onProgress: e => send({ type: 'progress', ...e })
         });
+        if (!complete) result.incompleto = { leidos: listings.length, total };
         if (!stopped) {
-          // Rows missing from the active list may still be paused: each one is searched on Mercado Libre before it goes.
-          const activeCodes = new Set(listings.map(l => l.code));
+          // The paused list is read once, so only rows neither active nor paused are searched one by one. If it cannot
+          // be read, every row missing from the active list is still searched: slower, never wrong.
+          send({ type: 'phase', phase: 'pausadas' });
+          let pausedCodes = [];
+          try {
+            pausedCodes = (await readPausedListings(session, { onCaptcha, shouldStop })).listings.map(l => l.code);
+          } catch (err) {
+            if (err.blocked || err.stopped) throw err;
+            console.warn('Sincronizar: no se pudo leer la lista de pausadas:', err.message);
+          }
+          result.pausadas_leidas = pausedCodes.length;
+          // Rows missing from both lists are searched on Mercado Libre one by one before they go.
+          const activeCodes = new Set([...listings.map(l => l.code), ...pausedCodes]);
           send({ type: 'phase', phase: 'quitando', total: inventoryRows.length });
           const gone = await findGoneFromMercadoLibre({
             inventoryRows, activeCodes, shouldStop,

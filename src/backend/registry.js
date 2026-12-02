@@ -2,9 +2,32 @@ const db = require('./db');
 
 let queue = Promise.resolve();
 
-// Publishes share one Chrome session, so they must not overlap.
+// Any Postgres advisory-lock key works as long as every process uses the same one.
+const CHROME_LOCK_KEY = 4170311;
+
+// Holds a Postgres advisory lock while fn runs, so a second server or the publicar-lista script waits its turn
+// instead of driving the same Chrome at the same time. The lock lives in the database session: if a process
+// dies, Postgres releases it on its own.
+async function withChromeLock(fn) {
+  const client = await db.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1)', [CHROME_LOCK_KEY]);
+  } catch (err) {
+    client.release();
+    throw err;
+  }
+  try {
+    return await fn();
+  } finally {
+    await client.query('SELECT pg_advisory_unlock($1)', [CHROME_LOCK_KEY]).catch(() => {});
+    client.release();
+  }
+}
+
+// Publishes, syncs and listing actions share one Chrome session, so they must not overlap: in this process
+// (the queue) nor across processes (the advisory lock).
 function exclusive(fn) {
-  const run = queue.then(() => fn());
+  const run = queue.then(() => withChromeLock(fn));
   queue = run.catch(() => {});
   return run;
 }
@@ -123,7 +146,23 @@ async function insertIfMissing(userId, { property_id, title, source_url, ml_url,
   return result.rowCount > 0;
 }
 
+// Plusval ids already read from listing descriptions, by Mercado Libre code.
+async function getListingIds(userId) {
+  const result = await db.query('SELECT ml_code, plusval_id FROM ml_listing_ids WHERE user_id = $1', [userId]);
+  return new Map(result.rows.map(r => [r.ml_code, r.plusval_id]));
+}
+
+async function rememberListingId(userId, mlCode, plusvalId) {
+  await db.query(
+    `INSERT INTO ml_listing_ids (user_id, ml_code, plusval_id) VALUES ($1, $2, $3)
+     ON CONFLICT (user_id, ml_code) DO UPDATE SET plusval_id = EXCLUDED.plusval_id, read_at = NOW()`,
+    [userId, String(mlCode), String(plusvalId)]
+  );
+}
+
 module.exports = {
+  getListingIds,
+  rememberListingId,
   getInventoryForSync,
   insertIfMissing,
   getDueForValidation,
@@ -133,6 +172,7 @@ module.exports = {
   markReactivated,
   markClosed,
   exclusive,
+  withChromeLock,
   getUserInventory,
   isPublishedByUser,
   markPublished

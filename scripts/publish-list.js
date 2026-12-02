@@ -86,7 +86,8 @@ async function main() {
       const onProgress = progress => {
         if (!warming && links[i + 1] && progress.stage === 'Ubicación') { warming = true; prewarmListing(PORT); }
       };
-      const result = await publishProperty(property, onProgress, profile, PORT);
+      // Same lock as the app: a sync or batch running in a server waits for this publication, and the other way round.
+      const result = await registry.exclusive(() => publishProperty(property, onProgress, profile, PORT));
       if (result.captcha) {
         console.log(id, 'CAPTCHA: Mercado Libre pidió verificación. Detenido; resuélvelo en Chrome y relanza.');
         break;
