@@ -22,6 +22,8 @@ const { corsMiddleware } = require('./cors');
 const { securityHeaders, csrfGuard, rateLimit, forceHttps, securityLog } = require('./security');
 const { errorHandler } = require('./error-handler');
 const { installProcessGuards } = require('./process-guards');
+const { notify } = require('./notify');
+const { askByEmail, repliesEnabled } = require('./email-decision');
 
 const app = express();
 // Railway and most hosts terminate TLS in a proxy; trust it so secure cookies and req.ip work.
@@ -452,6 +454,7 @@ app.post('/api/ml/batch', async (req, res) => {
           // Stop the batch: continuing could publish again something whose record is unknown.
           send({ type: 'item-done', index, id, status: 'failed', message: `Se publicó en Mercado Libre (${outcome.url}) pero no se pudo registrar. Lote detenido.` });
           send({ type: 'batch-done', ...summary, failed: summary.failed + 1, cancelled: false, stoppedByRecordError: true });
+          notify(`publicación sin registrar (usuario ${user})`, `La propiedad ${id} se publicó (${outcome.url}) pero no se pudo registrar. Lote detenido.`);
           await discard(upcoming?.ready);
           res.end();
           return;
@@ -481,7 +484,24 @@ app.post('/api/ml/batch', async (req, res) => {
         // If the browser left while this item was failing, nobody can answer: stop instead of waiting for the 30-minute timeout.
         if (cancelled) { summary.failed++; stopped = true; break; }
         send({ type: 'awaiting-decision', batchId, index, id, message: outcome.message, choice: outcome.choice });
-        const decision = await waitForDecision(batchId, user, outcome.choice);
+        const waiting = waitForDecision(batchId, user, outcome.choice);
+        // The same decision can arrive from the screen or by replying to the error email; the first one wins.
+        const abortEmail = new AbortController();
+        if (repliesEnabled()) {
+          askByEmail({ propertyId: id, userId: user, stage: outcome.resume?.stage, message: outcome.message, choice: outcome.choice },
+            { signal: abortEmail.signal, timeoutMs: DECISION_TIMEOUT_MS })
+            .then(reply => {
+              const pending = pendingDecisions.get(batchId);
+              if (!reply || abortEmail.signal.aborted || !pending) return;
+              if (reply.answer) chosenAnswers.set(batchId, reply.answer);
+              pending.finish(reply.action);
+            })
+            .catch(console.error);
+        } else {
+          notify(`publicación esperando tu respuesta (usuario ${user})`, `Propiedad ${id}: ${outcome.message}`);
+        }
+        const decision = await waiting;
+        abortEmail.abort();
         if (decision === 'retry') {
           resume = outcome.resume ? { ...outcome.resume } : null;
           const chosen = chosenAnswers.get(batchId);
@@ -500,6 +520,7 @@ app.post('/api/ml/batch', async (req, res) => {
     }
     await discard(upcoming?.ready);
     send({ type: 'batch-done', ...summary, cancelled: cancelled || stopped, ...(chromeDown ? { message: chromeDown } : {}) });
+    if (chromeDown) notify(`lote de publicación detenido (usuario ${user})`, `${chromeDown} Publicadas ${summary.published}.`);
     res.end();
   })();
 });
@@ -559,7 +580,10 @@ app.post('/api/inventory/sync', async (req, res) => {
       const session = await openListingSession(chrome.portFor(user));
       try {
         const shouldStop = () => stopped;
-        const onCaptcha = e => send({ type: 'captcha', ...e });
+        const onCaptcha = e => {
+          send({ type: 'captcha', ...e });
+          if (e.state === 'pending') notify(`captcha en Mercado Libre (usuario ${user})`, e.message);
+        };
         send({ type: 'phase', phase: 'leyendo' });
         const { listings, total, complete } = await readActiveListings(session, { onPage: e => send({ type: 'page', ...e }), onCaptcha, shouldStop });
         if (stopped) { send({ type: 'done', result: { detenido: true, leidos: listings.length } }); return; }
@@ -608,6 +632,7 @@ app.post('/api/inventory/sync', async (req, res) => {
   } catch (err) {
     console.error(err);
     send(err.stopped ? { type: 'done', result: { detenido: true } } : { type: 'error', message: err.message });
+    if (!err.stopped) notify(`la sincronización falló (usuario ${user})`, err.message.split('\n')[0]);
   }
   res.end();
 });
@@ -867,6 +892,7 @@ async function runBulk(user, action, ids, job) {
     job.current = null;
     job.finishedAt = new Date().toISOString();
     await logBulk(user, action, { event: 'fin', succeeded: job.succeeded, failed: job.failed.length, done: job.done, total: job.total, stopped: job.stopped, halted: job.halted });
+    if (job.halted) notify(`lote detenido (${action}, usuario ${user})`, `${job.halted} Hechos ${job.done} de ${job.total}, fallos ${job.failed.length}.`);
   }
 }
 
@@ -890,7 +916,10 @@ for (const [action, route] of [['pause', 'pause-all'], ['delete', 'delete-all'],
     const job = { action, running: true, stopped: false, total: ids.length, done: 0, succeeded: 0, failed: [], current: null, halted: null, startedAt: new Date().toISOString(), finishedAt: null };
     bulkJobs.set(bulkKey(action, user), job);
     await logBulk(user, action, { event: 'inicio', total: ids.length });
-    runBulk(user, action, ids, job).catch(err => { job.halted = `Se detuvo por un error: ${err.message}`; });
+    runBulk(user, action, ids, job).catch(err => {
+      job.halted = `Se detuvo por un error: ${err.message}`;
+      notify(`lote detenido (${action}, usuario ${user})`, job.halted);
+    });
     res.status(202).json({ job });
   });
 

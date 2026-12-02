@@ -14,7 +14,8 @@
     "publicar-lista": "node scripts/publish-list.js",
     "copiar-db": "node scripts/db/copy-to.js",
     "retitulo": "node scripts/retitle.js",
-    "poner-id": "node scripts/add-plusval-id.js"
+    "poner-id": "node scripts/add-plusval-id.js",
+    "probar-avisos": "node scripts/probar-avisos.js"
   },
   "engines": {
     "node": ">=22.13"
@@ -24,6 +25,9 @@
     "dotenv": "^18.0.5",
     "express": "^5.2.1",
     "http-proxy": "^1.18.1",
+    "imapflow": "^2.12.2",
+    "mailparser": "^3.15.2",
+    "nodemailer": "^10.6.3",
     "pg": "^8.11.0",
     "playwright": "^1.63.0",
     "sharp": "^0.35.5"
